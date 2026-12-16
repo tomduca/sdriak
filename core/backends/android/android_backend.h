@@ -74,6 +74,12 @@ namespace backend {
     void setAudioOutputUsesOpenSLES(bool usesOpenSLES);
     bool audioOutputUsesOpenSLES();
     bool hasUsbDeviceAvailable(const std::vector<DevVIDPID>& allowedVidPids);
+    // Attached devices with any of these IDs, without asking for permission; -1 if unknown.
+    int countUsbDevices(const std::vector<DevVIDPID>& allowedVidPids);
+
+    // The system HTTP proxy, "host:port\nexclusion,exclusion", or "" when
+    // none (MainActivity.getSystemProxy()). Callable from any thread.
+    std::string getSystemProxy();
 
     // Short haptic tick for UI feedback, e.g. a splitter drag handle engaging
     // (calls into MainActivity via JNI).

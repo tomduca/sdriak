@@ -1,3 +1,4 @@
+#include <atomic>
 #include <imgui.h>
 #include <config.h>
 #include <core.h>
@@ -14,6 +15,7 @@
 #include <gui/widgets/constellation_diagram.h>
 
 #include <fstream>
+#include <fmt/chrono.h>
 
 #define CONCAT(a, b) ((std::string(a) + b).c_str())
 
@@ -30,9 +32,7 @@ ConfigManager config;
 std::string genFileName(std::string prefix, std::string suffix) {
     time_t now = time(0);
     tm* ltm = localtime(&now);
-    char buf[1024];
-    sprintf(buf, "%s_%02d-%02d-%02d_%02d-%02d-%02d%s", prefix.c_str(), ltm->tm_hour, ltm->tm_min, ltm->tm_sec, ltm->tm_mday, ltm->tm_mon + 1, ltm->tm_year + 1900, suffix.c_str());
-    return buf;
+    return fmt::format("{}_{:%H-%M-%S_%d-%m-%Y}{}", prefix, *ltm, suffix);
 }
 
 #define INPUT_SAMPLE_RATE 150000
@@ -222,7 +222,8 @@ private:
 
     std::mutex recMtx;
     bool recording = false;
-    uint64_t dataWritten = 0;
+    // Written by the DSP thread, shown by the menu.
+    std::atomic<uint64_t> dataWritten{0};
     std::ofstream recFile;
     bool brokenModulation = false;
     bool oqpsk = false;

@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <algorithm>
 #include <utils/net.h>
 #include <utils/flog.h>
@@ -80,7 +81,7 @@ public:
             std::string sampTypeStr;
             if (inst.tryGet("sampleType", sampTypeStr) && sampleTypes.keyExists(sampTypeStr)) { sampType = sampleTypes.value(sampleTypes.keyId(sampTypeStr)); }
             std::string hostStr;
-            if (inst.tryGet("host", hostStr)) { strcpy(hostname, hostStr.c_str()); }
+            if (inst.tryGet("host", hostStr)) { std::snprintf(hostname, sizeof(hostname), "%s", hostStr.c_str()); }
             if (inst.tryGet("port", port)) { port = std::clamp<int>(port, 1, 65535); }
         }
 
@@ -88,6 +89,7 @@ public:
         protoId = protocols.valueId(proto);
         sampTypeId = sampleTypes.valueId(sampType);
 
+        handler.info.sourceInterface = SourceManager::SourceInterface::NetworkClient;
         sigpath::sourceManager.registerSource("Network", &handler);
     }
 
@@ -111,20 +113,6 @@ public:
     }
 
 private:
-    std::string getSrScaled(double sr) {
-        char buf[1024];
-        if (sr >= 1000000.0) {
-            sprintf(buf, "%.1lf MS/s", sr / 1000000.0);
-        }
-        else if (sr >= 1000.0) {
-            sprintf(buf, "%.1lf KS/s", sr / 1000.0);
-        }
-        else {
-            sprintf(buf, "%.1lf S/s", sr);
-        }
-        return std::string(buf);
-    }
-
     static void menuSelected(void* ctx) {
         NetworkSourceModule* _this = (NetworkSourceModule*)ctx;
         core::setInputSampleRate(_this->samplerate);

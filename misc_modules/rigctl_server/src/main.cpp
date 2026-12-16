@@ -1,8 +1,10 @@
+#include <cstdio>
 #include <utils/networking.h>
 #include <imgui.h>
 #include <module.h>
 #include <gui/gui.h>
 #include <gui/style.h>
+#include <gui/ui_dispatcher.h>
 #include <signal_path/signal_path.h>
 #include <core.h>
 #include <recorder_interface.h>
@@ -13,6 +15,11 @@
 #include <cmath>
 #include <cstring>
 #include <radio_interface.h>
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <fmt/format.h>
 #define CONCAT(a, b) ((std::string(a) + b).c_str())
 
 #define MAX_COMMAND_LENGTH 8192
@@ -33,6 +40,47 @@ enum {
 ConfigManager config;
 
 class SigctlServerModule : public ModuleManager::Instance {
+private:
+    struct ClientSession {
+        explicit ClientSession(net::Conn connection)
+            : connection(std::move(connection)) {}
+
+        bool isOpen() const {
+            return active.load() && connection && connection->isOpen();
+        }
+
+        int read(int count, bool enforceSize = false) {
+            if (!isOpen()) { return -1; }
+            return connection->read(count, dataBuf, enforceSize);
+        }
+
+        bool write(size_t count, uint8_t* data) {
+            std::lock_guard lck(ioMtx);
+            if (!isOpen()) { return false; }
+            if (!connection->write((int)count, data)) {
+                active = false;
+                connection->close();
+                return false;
+            }
+            return true;
+        }
+
+        void close() {
+            active = false;
+            if (connection) { connection->close(); }
+        }
+
+        uint8_t dataBuf[1024];
+        std::string command;
+
+    private:
+        // Declared after parser state so the connection is destroyed first
+        // and any in-flight operation has finished before those buffers die.
+        net::Conn connection;
+        std::atomic<bool> active{true};
+        std::mutex ioMtx;
+    };
+
 public:
     SigctlServerModule(std::string name) {
         this->name = name;
@@ -52,10 +100,14 @@ public:
             inst.ensure("recorder", "");
 
             std::string host;
-            if (inst.tryGet("host", host)) { strcpy(hostname, host.c_str()); }
+            if (inst.tryGet("host", host)) { std::snprintf(hostname, sizeof(hostname), "%s", host.c_str()); }
             inst.tryGet("port", port);
-            inst.tryGet("tuning", tuningEnabled);
-            inst.tryGet("recording", recordingEnabled);
+            bool tuning = tuningEnabled;
+            bool recording = recordingEnabled;
+            inst.tryGet("tuning", tuning);
+            inst.tryGet("recording", recording);
+            tuningEnabled = tuning;
+            recordingEnabled = recording;
             inst.tryGet("autoStart", autoStart);
             inst.tryGet("vfo", selectedVfo);
             inst.tryGet("recorder", selectedRecorder);
@@ -70,8 +122,7 @@ public:
         sigpath::vfoManager.onVfoDeleted.unbindHandler(&vfoDeletedHandler);
         core::moduleManager.onInstanceCreated.unbindHandler(&modChangedHandler);
         core::moduleManager.onInstanceDeleted.unbindHandler(&modChangedHandler);
-        if (client) { client->close(); }
-        if (listener) { listener->close(); }
+        stopServer();
     }
 
     void postInit() {
@@ -115,7 +166,13 @@ private:
         SigctlServerModule* _this = (SigctlServerModule*)ctx;
         float menuWidth = ImGui::GetContentRegionAvail().x;
 
-        bool listening = (_this->listener && _this->listener->isListening());
+        bool connected = false;
+        bool listening = false;
+        {
+            std::lock_guard lck(_this->sessionMtx);
+            connected = _this->session && _this->session->isOpen();
+            listening = _this->listener && _this->listener->isListening();
+        }
 
         if (listening) { style::beginDisabled(); }
         if (ImGui::InputText(CONCAT("##_rigctl_srv_host_", _this->name), _this->hostname, 1023)) {
@@ -155,12 +212,16 @@ private:
         ImGui::BeginTable(CONCAT("Stop##_rigctl_srv_tbl_", _this->name), 2);
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
-        if (ImGui::Checkbox(CONCAT("Tuning##_rigctl_srv_tune_ena_", _this->name), &_this->tuningEnabled)) {
-            config.edit().section(_this->name).set("tuning", _this->tuningEnabled);
+        bool tuning = _this->tuningEnabled;
+        if (ImGui::Checkbox(CONCAT("Tuning##_rigctl_srv_tune_ena_", _this->name), &tuning)) {
+            _this->tuningEnabled = tuning;
+            config.edit().section(_this->name).set("tuning", tuning);
         }
         ImGui::TableSetColumnIndex(1);
-        if (ImGui::Checkbox(CONCAT("Recording##_rigctl_srv_tune_ena_", _this->name), &_this->recordingEnabled)) {
-            config.edit().section(_this->name).set("recording", _this->recordingEnabled);
+        bool recording = _this->recordingEnabled;
+        if (ImGui::Checkbox(CONCAT("Recording##_rigctl_srv_tune_ena_", _this->name), &recording)) {
+            _this->recordingEnabled = recording;
+            config.edit().section(_this->name).set("recording", recording);
         }
         ImGui::EndTable();
 
@@ -177,7 +238,7 @@ private:
 
         ImGui::TextUnformatted("Status:");
         ImGui::SameLine();
-        if (_this->client && _this->client->isOpen()) {
+        if (connected) {
             ImGui::TextColored(ImVec4(0.0, 1.0, 0.0, 1.0), "Connected");
         }
         else if (listening) {
@@ -189,18 +250,39 @@ private:
     }
 
     void startServer() {
+        net::Listener newListener;
         try {
-            listener = net::listen(hostname, port);
-            listener->acceptAsync(clientHandler, this);
+            newListener = net::listen(hostname, port);
         }
         catch (const std::exception& e) {
             flog::error("Could not start rigctl server: {}", e.what());
+            return;
+        }
+
+        // A previous, no longer listening listener is released only after
+        // sessionMtx: its destructor joins its accept worker, which itself
+        // takes sessionMtx in clientHandler().
+        net::Listener oldListener;
+        {
+            std::lock_guard lck(sessionMtx);
+            stopping = false;
+            oldListener = std::move(listener);
+            listener = std::move(newListener);
+            listener->acceptAsync(clientHandler, this);
         }
     }
 
     void stopServer() {
-        if (client) { client->close(); }
-        listener->close();
+        std::shared_ptr<ClientSession> oldSession;
+        net::Listener oldListener;
+        {
+            std::lock_guard lck(sessionMtx);
+            stopping = true;
+            oldSession = std::move(session);
+            oldListener = std::move(listener);
+        }
+        if (oldSession) { oldSession->close(); }
+        if (oldListener) { oldListener->close(); }
     }
 
     void refreshModules() {
@@ -299,33 +381,51 @@ private:
 
     static void clientHandler(net::Conn _client, void* ctx) {
         SigctlServerModule* _this = (SigctlServerModule*)ctx;
-        //flog::info("New client!");
-
-        _this->client = std::move(_client);
-        // Drop any partial command left over from the previous client
-        _this->command.clear();
-        _this->client->readAsync(1024, _this->dataBuf, dataHandler, _this, false);
-        _this->client->waitForEnd();
-        _this->client->close();
-
-        //flog::info("Client disconnected!");
-
-        _this->listener->acceptAsync(clientHandler, _this);
-    }
-
-    static void dataHandler(int count, uint8_t* data, void* ctx) {
-        SigctlServerModule* _this = (SigctlServerModule*)ctx;
-
-        for (int i = 0; i < count; i++) {
-            if (data[i] == '\n') {
-                _this->commandHandler(_this->command);
-                _this->command.clear();
-                continue;
+        auto newSession = std::make_shared<ClientSession>(std::move(_client));
+        std::shared_ptr<ClientSession> oldSession;
+        bool reject = false;
+        {
+            std::lock_guard lck(_this->sessionMtx);
+            reject = _this->stopping;
+            if (!reject) {
+                oldSession = std::move(_this->session);
+                _this->session = newSession;
             }
-            if (_this->command.size() < MAX_COMMAND_LENGTH) { _this->command += (char)data[i]; }
+        }
+        if (oldSession) { oldSession->close(); }
+        if (reject) {
+            newSession->close();
+            return;
         }
 
-        _this->client->readAsync(1024, _this->dataBuf, dataHandler, _this, false);
+        // The listener's one worker services the current client directly.
+        // This preserves the old one-client-at-a-time behavior without the
+        // ConnClass read and write worker threads.
+        while (newSession->isOpen()) {
+            int count = newSession->read(sizeof(newSession->dataBuf), false);
+            if (count <= 0) { break; }
+            _this->processData(newSession.get(), count, newSession->dataBuf);
+        }
+        newSession->close();
+
+        {
+            std::lock_guard lck(_this->sessionMtx);
+            if (_this->session == newSession) { _this->session.reset(); }
+            if (!_this->stopping && _this->listener && _this->listener->isListening()) {
+                _this->listener->acceptAsync(clientHandler, _this);
+            }
+        }
+    }
+
+    void processData(ClientSession* client, int count, uint8_t* data) {
+        for (int i = 0; i < count; i++) {
+            if (data[i] == '\n') {
+                commandHandler(client, client->command);
+                client->command.clear();
+                continue;
+            }
+            if (client->command.size() < MAX_COMMAND_LENGTH) { client->command += (char)data[i]; }
+        }
     }
 
     // Hamlib mode names. The app's canonical spellings (RADIO_IFACE_MODE_NAMES)
@@ -381,7 +481,27 @@ private:
                s == "Main" || s == "Sub" || s == "MEM" || s == "TX" || s == "RX" || s == "None";
     }
 
-    void commandHandler(std::string cmd) {
+    // Starts or stops the selected recorder on the UI thread: the recorder
+    // updates its menu state when it starts or stops, and this handler runs on
+    // the network thread (upstream issue #1437). The caller holds recorderMtx.
+    // Returns false if the dispatcher rejected the job.
+    bool postRecorderCommand(bool start) {
+        const bool meteor = (recorderType == RECORDER_TYPE_METEOR_DEMODULATOR);
+        int code;
+        if (meteor) { code = start ? METEOR_DEMODULATOR_IFACE_CMD_START : METEOR_DEMODULATOR_IFACE_CMD_STOP; }
+        else { code = start ? RECORDER_IFACE_CMD_START : RECORDER_IFACE_CMD_STOP; }
+        return gui::uiDispatcher().post([recorder = selectedRecorder, code] {
+            // The recorder may have been removed while the job waited.
+            if (core::modComManager.getModuleName(recorder).empty()) { return; }
+            core::modComManager.callInterface(recorder, code, NULL, NULL);
+        });
+    }
+
+    void commandHandler(ClientSession* session, std::string cmd) {
+        // Keep the existing response sites concise while binding every reply
+        // to the session that supplied this command, never a module-global
+        // "current client" that a reconnect could replace.
+        ClientSession* client = session;
         std::string corr = "";
         std::vector<std::string> parts;
         bool lastWasSpace = false;
@@ -421,7 +541,7 @@ private:
             std::string arguments;
             if (parts.size() > 1) { arguments = cmd.substr(parts[0].size()); }
             for (char c : parts[0]) {
-                commandHandler(c + arguments);
+                commandHandler(session, c + arguments);
             }
             return;
         }
@@ -434,7 +554,7 @@ private:
 
             // if number of arguments isn't correct, return error
             if (parts.size() != 2) {
-                resp = "RPRT 1\n";
+                resp = "RPRT -1\n";
                 client->write(resp.size(), (uint8_t*)resp.c_str());
                 return;
             }
@@ -446,27 +566,35 @@ private:
                 return;
             }
 
-            // Parse frequency and assign it to the VFO
+            // Parse frequency and assign it to the VFO. The tune runs on the
+            // UI thread; until it has, `f` answers with the requested value.
             long long freq = std::stoll(parts[1]);
-            tuner::tune(tuner::TUNER_MODE_NORMAL, selectedVfo, freq);
-            resp = "RPRT 0\n";
+            const uint64_t id = pendingFreq->set(selectedVfo, (double)freq);
+            const bool queued = gui::uiDispatcher().post([pending = pendingFreq, vfo = selectedVfo, freq, id] {
+                tuner::tune(tuner::TUNER_MODE_NORMAL, vfo, freq);
+                pending->clear(id);
+            });
+            if (!queued) { pendingFreq->clear(id); }
+            resp = queued ? "RPRT 0\n" : "RPRT -9\n";
             client->write(resp.size(), (uint8_t*)resp.c_str());
         }
         else if (parts[0] == "f" || parts[0] == "\\get_freq") {
             std::lock_guard lck(vfoMtx);
 
-            // Get center frequency of the SDR
-            double freq = gui::waterfall.getCenterFrequency();
-
-            // Add the offset of the VFO if it exists
-            if (sigpath::vfoManager.vfoExists(selectedVfo)) {
-                freq += sigpath::vfoManager.getOffset(selectedVfo);
-            }
+            // A frequency this server set and the UI thread has not applied
+            // yet. Otherwise the centre frequency (atomic) plus the VFO offset
+            // (read under the VFO manager's lock; 0 for a missing VFO). While
+            // the GUI retunes, the two can briefly disagree; the next poll is
+            // consistent.
+            double freq;
+            if (const auto pending = pendingFreq->get(selectedVfo)) { freq = *pending; }
+            else { freq = gui::waterfall.getCenterFrequency() + sigpath::vfoManager.getOffset(selectedVfo); }
 
             // Respond with the frequency
-            char buf[128];
-            sprintf(buf, "%" PRIu64 "\n", (uint64_t)freq);
-            client->write(strlen(buf), (uint8_t*)buf);
+            // A uint64_t and the newline always fit.
+            char buf[32];
+            const auto reply = fmt::format_to_n(buf, sizeof(buf), "{}\n", (uint64_t)freq);
+            client->write((int)(reply.out - buf), (uint8_t*)buf);
         }
         else if (parts[0] == "M" || parts[0] == "\\set_mode") {
             std::lock_guard lck(vfoMtx);
@@ -481,7 +609,7 @@ private:
 
             // if number of arguments isn't correct, return error
             if (parts.size() != 3) {
-                resp = "RPRT 1\n";
+                resp = "RPRT -1\n";
                 client->write(resp.size(), (uint8_t*)resp.c_str());
                 return;
             }
@@ -490,7 +618,7 @@ private:
             int pos = 0;
             for (char c : parts[2]) {
                 if (!std::isdigit(c) && !(c == '-' && !pos)) {
-                    resp = "RPRT 1\n";
+                    resp = "RPRT -1\n";
                     client->write(resp.size(), (uint8_t*)resp.c_str());
                     return;
                 }
@@ -502,16 +630,36 @@ private:
             
             int newMode = hamlibModeFromName(newModeStr);
             if (newMode < 0) {
-                resp = "RPRT 1\n";
+                resp = "RPRT -1\n";
                 client->write(resp.size(), (uint8_t*)resp.c_str());
                 return;
             }
 
-            // If tuning is enabled, set the mode and optionally the bandwidth
+            // If tuning is enabled, set the mode and optionally the bandwidth.
+            // A mode change rebuilds the demodulator and its menu state, so it
+            // runs on the UI thread between frames, not here on the network
+            // thread (upstream issue #1437).
+            // Until it has run, `m` answers with the requested mode and
+            // bandwidth.
             if (!selectedVfo.empty() && core::modComManager.getModuleName(selectedVfo) == "radio" && tuningEnabled) {
-                core::modComManager.callInterface(selectedVfo, RADIO_IFACE_CMD_SET_MODE, &newMode, NULL);
-                if (newBandwidth > 0) {
-                    core::modComManager.callInterface(selectedVfo, RADIO_IFACE_CMD_SET_BANDWIDTH, &newBandwidth, NULL);
+                const uint64_t modeId = pendingMode->set(selectedVfo, newMode);
+                const uint64_t bwId = (newBandwidth > 0) ? pendingBandwidth->set(selectedVfo, newBandwidth) : 0;
+                const bool queued = gui::uiDispatcher().post([modeOverlay = pendingMode, bandwidthOverlay = pendingBandwidth,
+                                                              vfo = selectedVfo, newMode, newBandwidth, modeId, bwId]() mutable {
+                    // The radio may have been removed while the job waited.
+                    if (core::modComManager.getModuleName(vfo) == "radio") {
+                        core::modComManager.callInterface(vfo, RADIO_IFACE_CMD_SET_MODE, &newMode, NULL);
+                        if (newBandwidth > 0) {
+                            core::modComManager.callInterface(vfo, RADIO_IFACE_CMD_SET_BANDWIDTH, &newBandwidth, NULL);
+                        }
+                    }
+                    modeOverlay->clear(modeId);
+                    if (bwId) { bandwidthOverlay->clear(bwId); }
+                });
+                if (!queued) {
+                    pendingMode->clear(modeId);
+                    if (bwId) { pendingBandwidth->clear(bwId); }
+                    resp = "RPRT -9\n";
                 }
             }
 
@@ -522,17 +670,20 @@ private:
             resp = "RAW\n";
 
             // Replace raw with the mode if there is an active VFO and it belongs to a radio
+            // The radio answers GET_MODE from atomics, so this is safe here.
             if (!selectedVfo.empty() && core::modComManager.getModuleName(selectedVfo) == "radio") {
                 // The radio leaves the output untouched when no demod is
                 // selected, so initialize to a value with a known name.
                 int mode = RADIO_IFACE_MODE_RAW;
-                core::modComManager.callInterface(selectedVfo, RADIO_IFACE_CMD_GET_MODE, NULL, &mode);
+                if (const auto pending = pendingMode->get(selectedVfo)) { mode = *pending; }
+                else { core::modComManager.callInterface(selectedVfo, RADIO_IFACE_CMD_GET_MODE, NULL, &mode); }
                 resp = std::string(hamlibModeName(mode)) + "\n";
             }
 
             // Append the bandwidth of the VFO if there is one
             if (!selectedVfo.empty()) {
-                double bw = sigpath::vfoManager.getBandwidth(selectedVfo);
+                const auto pending = pendingBandwidth->get(selectedVfo);
+                double bw = pending ? *pending : sigpath::vfoManager.getBandwidth(selectedVfo);
                 resp += std::to_string(std::isnan(bw) ? 0 : (int)bw) + "\n";
             }
             else {
@@ -548,7 +699,7 @@ private:
 
             // if number of arguments isn't correct or the VFO is not "VFO", return error
             if (parts.size() != 2) {
-                resp = "RPRT 1\n";
+                resp = "RPRT -1\n";
                 client->write(resp.size(), (uint8_t*)resp.c_str());
                 return;
             }
@@ -557,7 +708,7 @@ private:
                 resp = "VFO\n";
             }
             else if (!isVfoToken(parts[1])) {
-                resp = "RPRT 1\n";
+                resp = "RPRT -1\n";
             }
 
             client->write(resp.size(), (uint8_t*)resp.c_str());
@@ -602,16 +753,8 @@ private:
                 return;
             }
 
-            // Send the command to the selected recorder
-            if (recorderType == RECORDER_TYPE_METEOR_DEMODULATOR) {
-                core::modComManager.callInterface(selectedRecorder, METEOR_DEMODULATOR_IFACE_CMD_START, NULL, NULL);
-            }
-            else {
-                core::modComManager.callInterface(selectedRecorder, RECORDER_IFACE_CMD_START, NULL, NULL);
-            }
-
-            // Respond with a success
-            resp = "RPRT 0\n";
+            // Send the command to the selected recorder, on the UI thread
+            resp = postRecorderCommand(true) ? "RPRT 0\n" : "RPRT -9\n";
             client->write(resp.size(), (uint8_t*)resp.c_str());
         }
         else if (parts[0] == "LOS" || parts[0] == "\\recorder_stop") {
@@ -624,26 +767,19 @@ private:
                 return;
             }
 
-            // Send the command to the selected recorder
-            if (recorderType == RECORDER_TYPE_METEOR_DEMODULATOR) {
-                core::modComManager.callInterface(selectedRecorder, METEOR_DEMODULATOR_IFACE_CMD_STOP, NULL, NULL);
-            }
-            else {
-                core::modComManager.callInterface(selectedRecorder, RECORDER_IFACE_CMD_STOP, NULL, NULL);
-            }
-
-            // Respond with a success
-            resp = "RPRT 0\n";
+            // Send the command to the selected recorder, on the UI thread
+            resp = postRecorderCommand(false) ? "RPRT 0\n" : "RPRT -9\n";
             client->write(resp.size(), (uint8_t*)resp.c_str());
         }
         else if (parts[0] == "q" || parts[0] == "\\quit") {
             // Will close automatically
         }
-        else if (parts[0] == "\\start") {
-            gui::mainWindow.setPlayState(true);
-        }
-        else if (parts[0] == "\\stop") {
-            gui::mainWindow.setPlayState(false);
+        else if (parts[0] == "\\start" || parts[0] == "\\stop") {
+            const bool play = parts[0] == "\\start";
+            // Legacy clients send these commands without reading a reply.
+            if (!gui::uiDispatcher().post([play] { gui::mainWindow.setPlayState(play); })) {
+                flog::warn("Rigctl command '{}' rejected by the UI dispatcher", parts[0]);
+            }
         }
         else if (parts[0] == "\\dump_state") {
             std::lock_guard lck(vfoMtx);
@@ -723,9 +859,10 @@ private:
             client->write(resp.size(), (uint8_t*)resp.c_str());
         }
         else {
-            // If command is not recognized, return error
+            // If command is not recognized, return error. Hamlib replies
+            // with negated error codes; -4 is RIG_ENIMPL (not implemented).
             flog::error("Rigctl client sent invalid command: '{0}'", cmd);
-            resp = "RPRT 1\n";
+            resp = "RPRT -4\n";
             client->write(resp.size(), (uint8_t*)resp.c_str());
             return;
         }
@@ -736,11 +873,10 @@ private:
 
     char hostname[1024];
     int port = 4532;
-    uint8_t dataBuf[1024];
     net::Listener listener;
-    net::Conn client;
-
-    std::string command = "";
+    std::shared_ptr<ClientSession> session;
+    std::mutex sessionMtx;
+    bool stopping = true;
 
     EventHandler<std::string> modChangedHandler;
     EventHandler<VFOManager::VFO*> vfoCreatedHandler;
@@ -759,9 +895,55 @@ private:
     int recorderId = 0;
     int recorderType = RECORDER_TYPE_RECORDER;
 
-    bool tuningEnabled = true;
-    bool recordingEnabled = false;
+    // Written by the menu, read by the network thread.
+    std::atomic<bool> tuningEnabled{true};
+    std::atomic<bool> recordingEnabled{false};
     bool autoStart = false;
+
+    // A value a setter queued for the UI thread. A read returns it until the
+    // queued job has applied it, so `f` after `F` (or `m` after `M`) sees the
+    // new value without waiting for the UI. Tied to the VFO it was set for,
+    // and dropped after kExpiry in case the dispatcher discarded the job
+    // (closed, or a new UI lifetime).
+    template <class T>
+    class PendingValue {
+    public:
+        uint64_t set(const std::string& vfo, T value) {
+            std::lock_guard lck(mtx);
+            m_vfo = vfo;
+            m_value = value;
+            m_active = true;
+            m_deadline = Clock::now() + kExpiry;
+            return ++m_id;
+        }
+
+        // Clears only the value set by request `id`, not a newer one.
+        void clear(uint64_t id) {
+            std::lock_guard lck(mtx);
+            if (id == m_id) { m_active = false; }
+        }
+
+        std::optional<T> get(const std::string& vfo) {
+            std::lock_guard lck(mtx);
+            if (!m_active || vfo != m_vfo || Clock::now() >= m_deadline) { return std::nullopt; }
+            return m_value;
+        }
+
+    private:
+        using Clock = std::chrono::steady_clock;
+        static constexpr std::chrono::seconds kExpiry{2};
+        std::mutex mtx;
+        std::string m_vfo;
+        T m_value{};
+        bool m_active = false;
+        Clock::time_point m_deadline{};
+        uint64_t m_id = 0;
+    };
+
+    // Shared with the queued jobs, which can outlive this module.
+    const std::shared_ptr<PendingValue<double>> pendingFreq = std::make_shared<PendingValue<double>>();
+    const std::shared_ptr<PendingValue<int>> pendingMode = std::make_shared<PendingValue<int>>();
+    const std::shared_ptr<PendingValue<double>> pendingBandwidth = std::make_shared<PendingValue<double>>();
 };
 
 MOD_EXPORT void _INIT_() {

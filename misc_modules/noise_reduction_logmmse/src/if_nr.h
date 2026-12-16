@@ -56,6 +56,7 @@ namespace dsp {
 
         // IN-PLACE: safe (in == out).
         void process(complex_t* in, int count, complex_t* out, int& outCount) {
+            params.hold.store(sigpath::isTransmitting(), std::memory_order_relaxed);
             // Detect sample rate / decimation changes: the noise profile is
             // only valid for the rate it was sampled at.
             int curFreq = (int)sigpath::iqFrontEnd.getSampleRate();
@@ -100,7 +101,8 @@ namespace dsp {
 
         long long lastReport = currentTimeMillis();
         long long cpuUsed = 0;
-        int percentUsage = 0;
+        // Written by the DSP thread, shown by the menu.
+        std::atomic<int> percentUsage{0};
         int prevPercentUsage = 0;
 
         int runMMSE(stream<complex_t>* _in, stream<complex_t>& out) {
@@ -121,7 +123,7 @@ namespace dsp {
                 cpuUsed = 0;
                 lastReport = ctm;
                 prevPercentUsage = percentUsage;
-                percentUsage = (usedSinceLastReport * 100) / timeSinceLastReport;
+                percentUsage = (int)((usedSinceLastReport * 100) / timeSinceLastReport);
                 if (prevPercentUsage >= 95 && percentUsage >= 95 && !disableCpuDeactivation) {
                     stopReason = "Slow CPU. Reduce sample rate.";
                 }
@@ -133,27 +135,17 @@ namespace dsp {
             return runMMSE(_in, out);
         }
 
-        void start() override {
-            txHandler.ctx = this;
-            txHandler.handler = [](bool txActive, void* ctx) {
-                auto _this = (IFNRLogMMSE*)ctx;
-                _this->params.hold = txActive;
-            };
-            sigpath::txState.bindHandler(&txHandler);
-            block::start();
-        }
         void stop() override {
             percentUsage = -1;
             block::stop();
-            sigpath::txState.unbindHandler(&txHandler);
         }
 
         bool bypass = true;
         // Written by the DSP thread, read by the UI thread every frame; points
         // to a string literal (or nullptr) so the load is a single atomic read.
         std::atomic<const char*> stopReason { nullptr };
-        bool disableCpuDeactivation = false;
-        EventHandler<bool> txHandler;
+        // Written by the menu, read by the DSP thread.
+        std::atomic<bool> disableCpuDeactivation{false};
     };
 
 

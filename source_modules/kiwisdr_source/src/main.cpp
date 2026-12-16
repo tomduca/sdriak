@@ -17,7 +17,6 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
-#define IMGUI_DEFINE_MATH_OPERATORS
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -37,9 +36,14 @@
 #include <config.h>
 #include <dsp/buffer/prebuffer.h>
 #include "utils/proto/kiwisdr.h"
+#include "utils/proto/kiwisdr_wf.h"
+#include <signal_path/spectrum_provider.h>
+#include <signal_path/iq_window_policy.h>
 #include "utils/url.h"
 #include "gui/smgui.h"
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <optional>
 #include <utility>
@@ -51,7 +55,9 @@
 #include <fstream>
 #include <atomic>
 #include <mutex>
-#include <gui/brown/kiwisdr_map.h>
+#include <gui/remote/browser.h>
+#include <gui/remote/recent.h>
+#include "kiwisdr_probe.h"
 
 
 SDRPP_MOD_INFO{
@@ -86,18 +92,25 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
     static constexpr uint64_t DEFAULT_MIN_FREQ = 10000ull;     // 10 kHz
     static constexpr uint64_t DEFAULT_MAX_FREQ = 30000000ull;  // 30 MHz
 
+    // A served frequency range, Hz.
+    struct FrequencyBand {
+        uint64_t startHz = 0;
+        uint64_t endHz = 0;
+    };
+
     char kiwisdrHost[1024] = "";
     int kiwisdrPort = 8073;
     std::string kiwisdrLoc = "";
     // Served frequency range of the selected server, if known (from the
     // directory 'bands' field). Used to constrain the tuning UI.
-    std::optional<ServerEntry::FrequencyBand> selectedBand;
+    std::optional<FrequencyBand> selectedBand;
     // Last native [lo, hi] pushed to sourceManager from the live-refine path,
     // so menuHandler only re-applies the limit when the served range changes.
     std::optional<std::pair<uint64_t, uint64_t>> appliedServedRange;
+    // Declared before kiwiSdrClient, which stops it from its destructor.
+    KiwiWaterfallClient wfClient;
     KiwiSDRClient kiwiSdrClient;
     std::string root;
-    KiwiSDRMapSelector selector;
 
     static constexpr size_t RECENT_MAX = 8;
 
@@ -108,15 +121,16 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         std::string host;
         int port = 8073;
         std::string loc;
-        std::optional<ServerEntry::FrequencyBand> band;
+        std::optional<FrequencyBand> band;
+        bool tls = false;
     };
     std::vector<RecentServer> recentServers; // front = most recent
 
     std::string kiwisdrHostPort() const {
-        return std::string(kiwisdrHost) + ":" + std::to_string(kiwisdrPort);
+        return remote::RemoteTarget{kiwisdrTls ? "https" : "http", kiwisdrHost, kiwisdrPort, ""}.hostPort();
     }
 
-    KiwiSDRSourceModule(std::string name, const std::string &root) : kiwiSdrClient(), selector(root, &config, "KiwiSDR Source") {
+    KiwiSDRSourceModule(std::string name, const std::string &root) : kiwiSdrClient() {
         this->name = name;
         this->root = root;
 
@@ -124,7 +138,7 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         // a pointless hop (a client should connect to the KiwiSDR directly),
         // and the disconnect handling relies on gui::mainWindow, which is
         // never driven on a server. Skip registration so the source doesn't
-        // appear in the server's list. Also the map selector is a custom canvas widget
+        // appear in the server's list. Also the remote browser is a custom canvas widget
         // that can't be serialized over the server protocol, so it has no counterpart
         // in the streamed (remote client) UI.
         if (core::args["server"].b()) { return; }
@@ -138,8 +152,9 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
                 kiwisdrHost[sizeof(kiwisdrHost) - 1] = '\0';
             }
             configAccess.tryGet("kiwisdr_port", kiwisdrPort);
+            configAccess.tryGet("kiwisdr_tls", kiwisdrTls);
             configAccess.tryGet("kiwisdr_loc", kiwisdrLoc);
-            ServerEntry::FrequencyBand b;
+            FrequencyBand b;
             if (configAccess.tryGet("kiwisdr_band_start", b.startHz) &&
                 configAccess.tryGet("kiwisdr_band_end", b.endHz) &&
                 b.startHz <= b.endHz) {
@@ -149,20 +164,37 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
             if (configAccess.tryGet("kiwisdr_buffer_ms", storedBufferMs)) {
                 bufferMs = std::clamp<int>(storedBufferMs, BUFFER_MS_MIN, BUFFER_MS_MAX);
             }
+            serverWaterfall = configAccess.value("kiwisdr_server_waterfall", true);
+            wfSpeed = std::clamp<int>(configAccess.value("kiwisdr_wf_speed", KiwiWaterfallClient::kMaxSpeed),
+                                      KiwiWaterfallClient::kMinSpeed, KiwiWaterfallClient::kMaxSpeed);
             recent = configAccess.value("kiwisdr_recent", json());
         }
         // Parsed outside the access: loadRecent() walks the whole list and
         // builds a string per entry, none of which needs the config mutex.
         if (!recent.is_null()) { loadRecent(recent); }
 
-        kiwiSdrClient.init(kiwisdrHostPort());
+        kiwiSdrClient.init(kiwisdrHostPort(), kiwisdrTls);
         chain.init(&rawStream, &stream);
-        chain.setSampleRate(kiwiSdrClient.IQDATA_FREQUENCY);
+        appliedRate = kiwiSdrClient.audioRate();
+        chain.setSampleRate(appliedRate);
         chain.setPrebufferMsec(bufferMs.load(), false, false);
         kiwiSdrClient.onSamples = [this](const dsp::complex_t* samples, int count) {
-            memcpy(rawStream.writeBuf, samples, count * sizeof(dsp::complex_t));
-            rawStream.swap(count);
+            for (int offset = 0; offset < count;) {
+                const int n = std::min(count - offset, rawStream.capacity());
+                memcpy(rawStream.writeBuf, samples + offset, n * sizeof(dsp::complex_t));
+                if (!rawStream.swap(n)) { return; }
+                sndPushed += (uint64_t)n;
+                offset += n;
+            }
         };
+        // Before onSamples: the packet's first sample is the next input.
+        kiwiSdrClient.onPacket = [this](const KiwiSDRClient::SndPacket& packet) {
+            const uint64_t first = sndInputBase + sndPushed;
+            seqClock.record(packet.seq, chain.playoutTime(first));
+            commitIQWindow(packet, first);
+        };
+        wfClient.onFrame = [this](const KiwiWaterfallClient::Frame& frame) { onWaterfallFrame(frame); };
+        provider.module = this;
 
         // Yeah no server-ception, sorry...
         // Initialize lists
@@ -173,30 +205,39 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         handler.startHandler = start;
         handler.stopHandler = stop;
         handler.tuneHandler = tune;
+        handler.uiTickHandler = uiTick;
         handler.stream = &stream;
 
-        kiwiSdrClient.onConnected = [&]() {
-            connected = true;
-            tune(lastTuneFrequency, this);
-        };
+        kiwiSdrClient.onConnected = [&]() { connected = true; };
 
         kiwiSdrClient.onDisconnected = [&]() {
             connected = false;
-            running = false;
-            gui::mainWindow.setPlayState(false);
+            sessionEnded = true;
         };
+        kiwiSdrClient.onError = [&](const std::string&) { sessionEnded = true; };
 
 
 
         // Load config
 
+        handler.info.sourceInterface = SourceManager::SourceInterface::NetworkClient;
         sigpath::sourceManager.registerSource("KiwiSDR", &handler);
+
+        remote::RemoteHandler remoteHandler;
+        remoteHandler.kind = remote::RemoteKind::KiwiSDR;
+        remoteHandler.sourceName = "KiwiSDR";
+        remoteHandler.supportsTls = true;
+        remoteHandler.probe = probeKiwiSDR;
+        remoteHandler.connect = [this](const remote::RemoteEntry& entry) { connectRemote(entry); };
+        sigpath::remoteRegistry.registerHandler(remoteHandler);
     }
 
     ~KiwiSDRSourceModule() {
         // Server mode: the constructor returned before registering.
         if (core::args["server"].b()) { return; }
+        sigpath::remoteRegistry.unregisterHandler(remote::RemoteKind::KiwiSDR);
         stop(this);
+        wfClient.stop();
         sigpath::sourceManager.unregisterSource("KiwiSDR");
     }
 
@@ -269,6 +310,7 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
             json j;
             j["host"] = r.host;
             j["port"] = r.port;
+            j["tls"] = r.tls;
             j["loc"] = r.loc;
             if (r.band) {
                 j["band_start"] = r.band->startHz;
@@ -289,9 +331,10 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
             RecentServer r;
             r.host = j["host"];
             r.port = j.value("port", 8073);
+            r.tls = j.value("tls", false);
             r.loc = j.value("loc", std::string());
             if (j.contains("band_start") && j.contains("band_end")) {
-                ServerEntry::FrequencyBand b;
+                FrequencyBand b;
                 b.startHz = j["band_start"];
                 b.endHz = j["band_end"];
                 if (b.startHz <= b.endHz) { r.band = b; }
@@ -307,17 +350,19 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
     // the MRU list, persist everything in one config write, re-derive the
     // tuning limits and re-point the client.
     void commitServer(const std::string& host, int port, const std::string& loc,
-                      const std::optional<ServerEntry::FrequencyBand>& band) {
+                      const std::optional<FrequencyBand>& band, bool tls) {
         std::strncpy(kiwisdrHost, host.c_str(), sizeof(kiwisdrHost) - 1);
         kiwisdrHost[sizeof(kiwisdrHost) - 1] = '\0';
         kiwisdrPort = port;
+        kiwisdrTls = tls;
         kiwisdrLoc = loc;
         selectedBand = band;
-        touchRecent(RecentServer{ host, port, loc, band });
+        touchRecent(RecentServer{ host, port, loc, band, tls });
         {
             auto configAccess = config.edit();
             configAccess.set("kiwisdr_host", host);
             configAccess.set("kiwisdr_port", port);
+            configAccess.set("kiwisdr_tls", tls);
             configAccess.set("kiwisdr_loc", loc);
             if (band) {
                 configAccess.set("kiwisdr_band_start", band->startHz);
@@ -330,7 +375,15 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
             configAccess.set("kiwisdr_recent", recentToJson());
         }
         applyFreqLimits();
-        kiwiSdrClient.init(kiwisdrHostPort());
+        kiwiSdrClient.init(kiwisdrHostPort(), kiwisdrTls);
+    }
+
+    // The remote browser's Connect: the browser has selected this source.
+    void connectRemote(const remote::RemoteEntry& entry) {
+        std::optional<FrequencyBand> band;
+        if (!entry.ranges.empty()) { band = FrequencyBand{ entry.ranges.front().first, entry.ranges.front().second }; }
+        commitServer(entry.target.host, entry.target.port, entry.location, band, entry.target.scheme == "https");
+        gui::mainWindow.setPlayState(true);
     }
 
     // Apply a hand-typed host/port (from the text boxes on commit). A typed
@@ -339,18 +392,25 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
     // the default tuning range.
     void applyTypedServer() {
         std::string loc;
-        std::optional<ServerEntry::FrequencyBand> band;
+        std::optional<FrequencyBand> band;
+        bool tls = false;
         if (const RecentServer* r = findRecent(kiwisdrHost, kiwisdrPort)) {
             loc = r->loc;
             band = r->band;
+            tls = r->tls;
         }
-        commitServer(kiwisdrHost, kiwisdrPort, loc, band);
+        commitServer(kiwisdrHost, kiwisdrPort, loc, band, tls);
+        remote::RemoteTarget target{ tls ? "https" : "http", kiwisdrHost, kiwisdrPort, "" };
+        auto entry = remote::manualEntry(remote::RemoteKind::KiwiSDR, target, loc);
+        if (band) { entry.ranges.emplace_back(band->startHz, band->endHz); }
+        entry.location = loc;
+        remote::recordRecent(entry);
     }
 
     void applyRecent(int idx) {
         if (idx < 0 || idx >= (int)recentServers.size()) { return; }
         RecentServer r = recentServers[idx]; // copy: commitServer reorders the list
-        commitServer(r.host, r.port, r.loc, r.band);
+        commitServer(r.host, r.port, r.loc, r.band, r.tls);
     }
 
     void removeRecent(int idx) {
@@ -361,13 +421,17 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
 
     static void menuSelected(void* ctx) {
         KiwiSDRSourceModule* _this = (KiwiSDRSourceModule*)ctx;
-        core::setInputSampleRate(12000); // fixed for kiwisdr
+        // The server's audio_rate (12000, 20250 on rx3.wf3), the default
+        // until one has reported it; uiTick follows later changes.
+        _this->appliedRate = _this->kiwiSdrClient.audioRate();
+        core::setInputSampleRate(_this->appliedRate);
         _this->applyFreqLimits();
         flog::info("KiwiSDRSourceModule '{0}': Menu Select!", _this->name);
     }
 
     static void menuDeselected(void* ctx) {
         KiwiSDRSourceModule* _this = (KiwiSDRSourceModule*)ctx;
+        _this->unregisterProvider();
         // Release the range constraint so a stale KiwiSDR band doesn't leak
         // into whatever source is selected next.
         sigpath::sourceManager.clearTuningLimits();
@@ -375,16 +439,321 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         flog::info("KiwiSDRSourceModule '{0}': Menu Deselect!", _this->name);
     }
 
+    // UI thread, once per frame while selected: the network threads only
+    // store what the server reported; the DSP rate, the waterfall and the
+    // server waterfall's view change here.
+    static void uiTick(void* ctx) {
+        KiwiSDRSourceModule* _this = (KiwiSDRSourceModule*)ctx;
+        if (_this->sessionEnded.exchange(false) && _this->running.load()) {
+            gui::mainWindow.setPlayState(false);
+            return;
+        }
+        const int rate = _this->kiwiSdrClient.audioRate();
+        if (rate != _this->appliedRate) {
+            flog::info("KiwiSDRSourceModule '{0}': server audio rate {1}", _this->name, rate);
+            _this->appliedRate = rate;
+            core::setInputSampleRate(rate);
+            _this->applyBufferMode(true);
+            if (_this->providerRegistered) { sigpath::vfoManager.setIQWindow(_this->intendedW.load(), _this->iqWindowWidth()); }
+        }
+        _this->serverWaterfallTick();
+        if (_this->providerRegistered) { _this->placeIQWindow(); }
+        if (_this->running.load() && _this->connected.load()) { _this->sendIQTune(true); }
+    }
+
+    // Server waterfall (W/F) -------------------------------------------------
+
+    // The SpectrumProvider core sees; all calls on the UI thread.
+    struct Provider : public SpectrumProvider {
+        KiwiSDRSourceModule* module = nullptr;
+        std::string name() const override { return "KiwiSDR"; }
+        int binCount() const override { return KiwiWaterfallClient::kBins; }
+        std::vector<double> zoomSpans() const override { return module->wfSpans; }
+        void requestSpan(double spanHz) override { module->requestSpan(spanHz); }
+        bool available() const override {
+            return module->running.load() && module->wfClient.available();
+        }
+        std::string unavailableReason() const override { return module->wfClient.unavailableReason(); }
+        std::pair<float, float> defaultLevels() const override { return { -120.0f, -50.0f }; }
+    };
+
+    // Playout time of each recent SND packet by its seq: a W/F line carries
+    // the seq of the audio leaving when it was computed.
+    class SeqClock {
+    public:
+        void record(uint32_t seq, std::chrono::steady_clock::time_point t) {
+            std::lock_guard lck(m_mtx);
+            m_slots[seq % kSlots] = Slot{ seq, t, true };
+        }
+        std::optional<std::chrono::steady_clock::time_point> find(uint32_t seq) {
+            std::lock_guard lck(m_mtx);
+            const Slot& s = m_slots[seq % kSlots];
+            if (!s.valid || s.seq != seq) { return std::nullopt; }
+            return s.t;
+        }
+        void clear() {
+            std::lock_guard lck(m_mtx);
+            m_slots.fill(Slot{});
+        }
+    private:
+        static constexpr size_t kSlots = 256;
+        struct Slot {
+            uint32_t seq = 0;
+            std::chrono::steady_clock::time_point t{};
+            bool valid = false;
+        };
+        std::mutex m_mtx;
+        std::array<Slot, kSlots> m_slots{};
+    };
+
+    // IQ window -----------------------------------------------------------
+    //
+    // With the server waterfall, the SND stream is a window at C + W inside
+    // the displayed span; the VFOs keep their place and the window follows
+    // them (iq_window_policy.h). W is display-domain Hz from C.
+
+    // Usable window: the passband +-(rate/2 - 100) less 300 Hz of margin
+    // and the filter's roll-off on each side.
+    double iqWindowWidth() const { return (double)appliedRate - 600.0; }
+
+    // W in hardware Hz: Invert IQ mirrors the display.
+    double hardwareOffset(double w) const { return uiInvertIQ.load() ? -w : w; }
+
+    // UI thread, while the provider is registered: place the window over
+    // the VFOs, inside the receiver range.
+    void placeIQWindow() {
+        IQWindowInput in;
+        const std::string& selected = gui::waterfall.selectedVFO;
+        if (const ImGui::WaterfallVFO* sel = gui::waterfall.getSelectedVFO()) { in.passbands.emplace_back(sel->lowerOffset, sel->upperOffset); }
+        for (auto const& [name, vfo] : gui::waterfall.vfos) {
+            if (name != selected) { in.passbands.emplace_back(vfo->lowerOffset, vfo->upperOffset); }
+        }
+        in.currentOffset = intendedW.load();
+        in.width = iqWindowWidth();
+        in.margin = 0.1 * in.width;
+        // Hardware limits: the whole passband inside 0 ... bandwidth.
+        const double half = (double)appliedRate / 2.0;
+        const double centreBb = lastTuneFrequency - (double)kiwiSdrClient.frequencyOffsetHz();
+        const double lo = half - centreBb;
+        const double hi = wfClient.setup().bandwidthHz - half - centreBb;
+        in.minOffset = uiInvertIQ.load() ? -hi : lo;
+        in.maxOffset = uiInvertIQ.load() ? -lo : hi;
+        const double w = chooseIQWindow(in);
+        if (std::fabs(w - intendedW.load()) >= 1.0) {
+            intendedW = w;
+            sigpath::vfoManager.setIQWindow(w, in.width);
+        }
+    }
+
+    // Send the SND tune for C + W. From tune() at once, from the UI tick
+    // when the window moved (rate-limited to 8 per second). A send that
+    // moves the window arms the commit (commitIQWindow).
+    void sendIQTune(bool rateLimited) {
+        std::lock_guard lck(iqTuneMtx);
+        const double w = providerRegistered ? intendedW.load() : 0.0;
+        const double hw = hardwareOffset(w);
+        const double freq = lastTuneFrequency + hw;
+        const auto now = std::chrono::steady_clock::now();
+        if (sentIqValid && std::fabs(freq - sentIqFreq) < 0.5) { return; }
+        if (rateLimited && now - lastIqSend < std::chrono::milliseconds(125)) { return; }
+        if (!sentIqValid || std::fabs(hw - sentHwW) >= 0.5) {
+            pendingW = w;
+            pendingSinceTicks = now.time_since_epoch().count();
+            pendingActive = true;
+        }
+        kiwiSdrClient.tune(freq, KiwiSDRClient::TUNE_IQ);
+        sentIqFreq = freq;
+        sentHwW = hw;
+        sentIqValid = true;
+        lastIqSend = now;
+    }
+
+    // SND thread, every packet before its samples: once the server applies a
+    // window move, commit the VFOs' DSP offsets at the sample where the IQ
+    // switched, muting around it. KiwiSDR flags the first packet after a
+    // retune (NEW_FREQ); the switch falls about 24 ms into it (research
+    // 8.2, 8.6). Without the flag (Kiwi-compatible servers, or none within
+    // 400 ms), commit at the first packet 150 ms after the command.
+    void commitIQWindow(const KiwiSDRClient::SndPacket& packet, uint64_t firstSample) {
+        if (!pendingActive.load()) { return; }
+        const double sr = kiwiSdrClient.sampleRate();
+        const auto since = std::chrono::steady_clock::now()
+                           - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(pendingSinceTicks.load()));
+        const bool compatible = kiwiSdrClient.flavour() == KiwiSDRClient::Flavour::KiwiCompatible;
+        if (packet.newFreq && !compatible) {
+            pendingActive = false;
+            scheduleCommit(firstSample + (uint64_t)std::llround(0.024 * sr), pendingW.load(), 0.006, packet.count);
+            return;
+        }
+        const bool noFlag = compatible || since > std::chrono::milliseconds(400);
+        if (noFlag && since >= std::chrono::milliseconds(150)) {
+            pendingActive = false;
+            scheduleCommit(firstSample, pendingW.load(), 0.020, packet.count);
+        }
+    }
+
+    // Mute every VFO from halfMute before index to halfMute after it, and
+    // commit W at index. A marker fires before the whole output block that
+    // holds its sample, so the mute also covers one block.
+    void scheduleCommit(uint64_t index, double w, double halfMute, int packetSamples) {
+        const double sr = kiwiSdrClient.sampleRate();
+        const uint64_t half = (uint64_t)std::llround(halfMute * sr);
+        const int block = std::max(packetSamples, (int)std::lround(0.010 * sr));
+        const int muteSamples = (int)(2 * half) + block;
+        chain.scheduleMarker(index > half ? index - half : 0, [muteSamples] { sigpath::vfoManager.muteAllFor(muteSamples); });
+        chain.scheduleMarker(index, [w] { sigpath::vfoManager.commitIQWindowOffset(w); });
+    }
+
+    // UI thread: the deepest zoom whose span still covers spanHz.
+    void requestSpan(double spanHz) {
+        int zoom = 0;
+        for (int z = 0; z < (int)wfSpans.size(); z++) {
+            if (wfSpans[(size_t)z] >= spanHz * (1.0 - 1e-9)) { zoom = z; }
+        }
+        wantZoom = zoomUnsupported.load() ? 0 : zoom;
+    }
+
+    void serverWaterfallTick() {
+        // What the W/F thread needs to place a frame in the display domain.
+        uiTuningOffset = sigpath::sourceManager.getTuningOffset();
+        uiCentre = gui::waterfall.getCenterFrequency();
+        uiInvertIQ = sigpath::iqFrontEnd.getInvertIQ();
+
+        // Core takes the provider away when it reports unavailable.
+        if (providerRegistered && sigpath::iqFrontEnd.spectrumProvider() != &provider) {
+            providerRegistered = false;
+        }
+        // Stopped or switched off: this source withdraws the provider. A
+        // waterfall that fails mid-session is left to core, which falls back
+        // to the local FFT with a notice; it is not registered again until
+        // the next session.
+        if (!(serverWaterfall && running.load() && connected.load())) {
+            unregisterProvider();
+            return;
+        }
+
+        const KiwiWaterfallClient::Setup setup = wfClient.setup();
+        if (!providerRegistered) {
+            if (!wfClient.available() || sigpath::iqFrontEnd.spectrumProvider() != nullptr) { return; }
+            wfSpans.clear();
+            for (int z = 0; z <= setup.zoomCap; z++) { wfSpans.push_back(KiwiWaterfallClient::zoomSpanHz(setup, z)); }
+            sigpath::iqFrontEnd.setSpectrumProvider(&provider);
+            providerRegistered = true;
+            wantZoom = 0;
+            sentZoom = -1;
+            appliedZoom = -1;
+            intendedW = 0.0;
+            sigpath::vfoManager.setIQWindow(0.0, iqWindowWidth());
+        }
+
+        // The span the frames say the server computes.
+        int zoom = frameZoom.load();
+        if (zoom < 0) { zoom = wantZoom; }
+        if (zoom != appliedZoom && zoom >= 0 && zoom < (int)wfSpans.size()) {
+            appliedZoom = zoom;
+            core::setDisplaySpan(wfSpans[(size_t)zoom]);
+        }
+
+        // View: zoom and centre (baseband kHz), at most 8 sends per second;
+        // a held-back change goes out once the interval has passed.
+        const double cfKhz = (lastTuneFrequency - (double)kiwiSdrClient.frequencyOffsetHz()) / 1e3;
+        const auto now = std::chrono::steady_clock::now();
+        // A server whose frame headers never leave zoom 0, x_bin 0 after a
+        // zoom request (the PhantomSDR-Plus KiwiSDR bridge labels every line
+        // that way) would have its zoomed lines drawn across the whole band.
+        // Such a session stays at zoom 0. One header with another zoom or
+        // offset rules this out for the session.
+        if (!zoomUnsupported.load() && !zoomHeaderSeen.load() && sentZoom > 0 && now - lastViewSend >= std::chrono::seconds(2)
+            && framesSinceView.load() >= 10) {
+            zoomUnsupported = true;
+            wantZoom = 0;
+            flog::warn("KiwiSDR: the server's waterfall frames do not report their zoom; staying at zoom 0");
+        }
+        const bool changed = (wantZoom != sentZoom) || std::fabs(cfKhz - sentCfKhz) >= 0.001;
+        if (changed && now - lastViewSend >= std::chrono::milliseconds(125)) {
+            wfClient.setView(wantZoom, cfKhz);
+            framesSinceView = 0;
+            sentZoom = wantZoom;
+            sentCfKhz = cfKhz;
+            lastViewSend = now;
+        }
+    }
+
+    // UI thread.
+    void unregisterProvider() {
+        if (!providerRegistered) { return; }
+        providerRegistered = false;
+        if (sigpath::iqFrontEnd.spectrumProvider() == &provider) {
+            sigpath::iqFrontEnd.setSpectrumProvider(nullptr);
+        }
+        core::clearDisplaySpan();
+        // W = 0 at once; the retune to C follows from the UI tick.
+        sigpath::vfoManager.clearIQWindow();
+        intendedW = 0.0;
+        appliedZoom = -1;
+    }
+
+    // W/F thread: one line to core, in the display domain.
+    void onWaterfallFrame(const KiwiWaterfallClient::Frame& frame) {
+        if (!connected.load() || frame.count <= 0) { return; }
+        const KiwiWaterfallClient::Setup setup = wfClient.setup();
+        wfFrame.bins.resize((size_t)frame.count);
+        for (int i = 0; i < frame.count; i++) {
+            wfFrame.bins[(size_t)i] = KiwiWaterfallClient::binDbm(setup, frame.bins[i]);
+        }
+        const double span = KiwiWaterfallClient::zoomSpanHz(setup, frame.zoom) * frame.count / KiwiWaterfallClient::kBins;
+        wfFrame.spanHz = span;
+        const double nativeStart = KiwiWaterfallClient::frameStartHz(setup, frame.xBin) + kiwiSdrClient.frequencyOffsetHz();
+        placeSpectrumFrame(wfFrame, nativeStart, uiTuningOffset.load(), uiCentre.load(), uiInvertIQ.load());
+        wfFrame.presentAt = presentAt(frame.seq);
+        frameZoom.store(frame.zoom);
+        framesSinceView.fetch_add(1);
+        if (frame.zoom != 0 || frame.xBin != 0) { zoomHeaderSeen = true; }
+        // The queue swaps in an older buffer, which the next frame reuses.
+        sigpath::iqFrontEnd.pushSpectrum(std::move(wfFrame));
+    }
+
+    // When the line should appear: with the audio of its seq on KiwiSDR
+    // firmware, else (no seq match, or a Kiwi-compatible server's unrelated
+    // seq) after the audio now in the prebuffer.
+    std::chrono::steady_clock::time_point presentAt(uint32_t seq) {
+        if (kiwiSdrClient.flavour() == KiwiSDRClient::Flavour::KiwiSDR) {
+            if (auto t = seqClock.find(seq)) { return *t; }
+        }
+        const double delay = (double)chain.bufferedSamples() / kiwiSdrClient.sampleRate();
+        return std::chrono::steady_clock::now()
+               + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(delay));
+    }
+
     static void start(void* ctx) {
         KiwiSDRSourceModule* _this = (KiwiSDRSourceModule*)ctx;
         if (_this->running.load()) { return; }
         if (_this->running.exchange(true)) { return; }
+        _this->sessionEnded = false;
         {
             std::lock_guard lck(_this->bufferModeMtx);
             _this->rawStream.clearWriteStop();
-            _this->applyBufferModeLocked(true);
+            _this->chain.setPrebufferMsec(_this->bufferMs.load(), true, false);
+            // A block left unread by the last session would shift this
+            // session's input indices (PrebufferedLink::discardUnreadInput).
+            _this->chain.discardUnreadInput();
+            _this->sndInputBase = _this->chain.samplesIn();
+            _this->sndPushed = 0;
             _this->chain.start();
         }
+        _this->seqClock.clear();
+        _this->frameZoom = -1;
+        _this->framesSinceView = 0;
+        _this->zoomHeaderSeen = false;
+        _this->zoomUnsupported = false;
+        {
+            std::lock_guard lck(_this->iqTuneMtx);
+            _this->sentIqValid = false;
+            _this->pendingActive = false;
+        }
+        _this->kiwiSdrClient.waterfall = _this->serverWaterfall ? &_this->wfClient : nullptr;
+        _this->kiwiSdrClient.waterfallSpeed = _this->wfSpeed;
+        _this->kiwiSdrClient.waterfallCfKhz = _this->lastTuneFrequency / 1e3;
         _this->kiwiSdrClient.start();
         flog::info("KiwiSDRSourceModule '{0}': Start!", _this->name);
     }
@@ -398,6 +767,8 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         // mutex so a concurrent applyBufferMode can finish its switch.
         _this->rawStream.stopWriter();
         _this->kiwiSdrClient.stop();
+        _this->connected = false;
+        _this->unregisterProvider();
         {
             std::lock_guard lck(_this->bufferModeMtx);
             _this->chain.stop();
@@ -406,18 +777,13 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         flog::info("KiwiSDRSourceModule '{0}': Stop!", _this->name);
     }
 
-    // Serialized against stop(): the slider applies the mode on the GUI
-    // thread, while stop() can arrive on the client's network thread
-    // (onDisconnected -> setPlayState(false) -> SourceManager::stop). An
-    // unsynchronized interleaving could restart the prebuffer after stop()
-    // already tore it down.
     void applyBufferMode(bool resetBuffer) {
         std::lock_guard lck(bufferModeMtx);
         applyBufferModeLocked(resetBuffer);
     }
 
     void applyBufferModeLocked(bool resetBuffer) {
-        chain.setSampleRate(kiwiSdrClient.IQDATA_FREQUENCY);
+        chain.setSampleRate(appliedRate);
         // A live mode switch re-plumbs the link while the KiwiSDR network
         // thread may sit blocked in rawStream.swap(); release it for the
         // duration of the switch (it tolerates the dropped block).
@@ -435,7 +801,7 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         KiwiSDRSourceModule* _this = (KiwiSDRSourceModule*)ctx;
         _this->lastTuneFrequency = freq;
         if (_this->running.load() && _this->connected.load()) {
-            _this->kiwiSdrClient.tune(freq, KiwiSDRClient::TUNE_IQ);
+            _this->sendIQTune(false);
         }
         flog::info("KiwiSDRSourceModule '{0}': Tune: {1}!", _this->name, freq);
     }
@@ -467,21 +833,11 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         // constructor), so this menu only ever renders locally.
         const bool playing = gui::mainWindow.isPlaying();
 
-        ImGui::BeginDisabled(playing);
-        if (ImGui::Button("Choose on map...")) {
-            _this->selector.openPopup();
+        // The shared remote browser, KiwiSDR only. Its Connect stops the
+        // radio first, so it stays enabled while playing.
+        if (ImGui::Button("Browse...##_kiwisdr_browse")) {
+            remote::openBrowser(remote::RemoteKind::KiwiSDR);
         }
-        ImGui::EndDisabled();
-
-        _this->selector.drawPopup([=](const std::string &hostPort, const std::string &loc, const std::optional<ServerEntry::FrequencyBand> &band) {
-            auto parsed = url::splitHostPort(hostPort);
-            std::string host = parsed ? parsed->host : hostPort;
-            int port = parsed ? parsed->port : 8073;
-            // The KiwiSDR source is the active source while this popup is
-            // open, so commitServer's applyFreqLimits() retunes the digit
-            // limits to the newly chosen server.
-            _this->commitServer(host, port, loc, band);
-        });
 
         ImGui::BeginDisabled(playing);
         if (SmGui::InputText(("##_kiwisdr_host_" + _this->name).c_str(),
@@ -545,6 +901,15 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
         if (!_this->kiwisdrLoc.empty())
             SmGui::TextF("Loc: %s", _this->kiwisdrLoc.c_str());
         SmGui::TextF("Status: %s", _this->kiwiSdrClient.getConnectionStatus().c_str());
+        if (_this->connected.load()) {
+            const KiwiSDRClient& c = _this->kiwiSdrClient;
+            const char* server = c.flavour() == KiwiSDRClient::Flavour::KiwiSDR          ? "KiwiSDR"
+                                 : c.flavour() == KiwiSDRClient::Flavour::KiwiCompatible ? "Kiwi-compatible"
+                                                                                         : "?";
+            SmGui::TextF("%s, %.3f S/s, RSSI %.0f dBm", server, c.sampleRate(), c.rssiDbm());
+            if (c.seqGaps() > 0) { SmGui::TextF("Lost packets: %llu", (unsigned long long)c.seqGaps()); }
+            if (c.adcOverloadRecent()) { SmGui::TextF("ADC overload"); }
+        }
 
         std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
         auto tmm = safeLocalTime(t);
@@ -561,6 +926,40 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
             _this->bufferMs.store(bufMs);
             _this->applyBufferMode(true);
             config.edit().set("kiwisdr_buffer_ms", bufMs);
+        }
+
+        // Server waterfall: opened with the session, so the switch applies
+        // on the next start; the speed applies live.
+        ImGui::BeginDisabled(playing);
+        if (ImGui::Checkbox(("Server waterfall##_kiwisdr_wf_" + _this->name).c_str(), &_this->serverWaterfall)) {
+            config.edit().set("kiwisdr_server_waterfall", _this->serverWaterfall);
+        }
+        ImGui::EndDisabled();
+        if (_this->serverWaterfall) {
+            static const char* kSpeeds = "1 fps\0" "5 fps\0" "13 fps\0" "23 fps\0";
+            int speedId = _this->wfSpeed - KiwiWaterfallClient::kMinSpeed;
+            ImGui::LeftLabel("Waterfall speed");
+            ImGui::FillWidth();
+            if (ImGui::Combo(("##_kiwisdr_wf_speed_" + _this->name).c_str(), &speedId, kSpeeds)) {
+                _this->wfSpeed = speedId + KiwiWaterfallClient::kMinSpeed;
+                _this->wfClient.setSpeed(_this->wfSpeed);
+                config.edit().set("kiwisdr_wf_speed", _this->wfSpeed);
+            }
+            if (playing && _this->connected.load()) {
+                if (_this->providerRegistered) {
+                    const auto setup = _this->wfClient.setup();
+                    if (_this->zoomUnsupported.load()) {
+                        SmGui::TextF("Waterfall: server, zoom 0 only (frames do not report their zoom)");
+                    }
+                    else {
+                        SmGui::TextF("Waterfall: server, zoom %d of %d", std::max(_this->appliedZoom, 0), setup.zoomCap);
+                    }
+                }
+                else {
+                    const std::string reason = _this->wfClient.unavailableReason();
+                    SmGui::TextF("Waterfall: local (%s)", reason.empty() ? "server waterfall unavailable" : reason.c_str());
+                }
+            }
         }
 
         KiwiSDRClient::AgcSettings agc = _this->kiwiSdrClient.getAgc();
@@ -594,6 +993,8 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
 
     std::string name;
     bool enabled = true;
+    bool kiwisdrTls = false;
+    std::atomic<bool> sessionEnded{false};
     std::atomic<bool> running{false};
     std::atomic<bool> connected{false};
     // Shared prebuffer target in milliseconds; applied live while playing.
@@ -602,14 +1003,60 @@ struct KiwiSDRSourceModule : public ModuleManager::Instance {
     double freq;
     bool serverBusy = false;
 
-    dsp::stream<dsp::complex_t> rawStream;
-    dsp::stream<dsp::complex_t> stream;
+    dsp::stream<dsp::complex_t> rawStream{8192};
+    dsp::stream<dsp::complex_t> stream{8192};
     dsp::buffer::PrebufferedLink<dsp::complex_t> chain;
     // Guards the prebuffer/bypass mode switch (the chain's routing and
     // start/stop) between the GUI thread and a stop() arriving on the
     // client's network thread.
     std::mutex bufferModeMtx;
     SourceManager::SourceHandler handler;
+    // The rate the DSP and the prebuffer run at; GUI thread.
+    int appliedRate = KiwiSDRClient::kDefaultAudioRate;
+
+    // Server waterfall settings (config), UI thread.
+    bool serverWaterfall = true;
+    int wfSpeed = KiwiWaterfallClient::kMaxSpeed;
+    // UI thread.
+    Provider provider;
+    // Written on the UI thread; the tune path reads it on any thread.
+    std::atomic<bool> providerRegistered{false};
+    std::vector<double> wfSpans;   // span per zoom, 0 ... zoom_cap
+    int wantZoom = 0;
+    int sentZoom = -1;
+    double sentCfKhz = 0.0;
+    int appliedZoom = -1;          // zoom whose span core shows
+    std::chrono::steady_clock::time_point lastViewSend{};
+    // Written on the UI thread, read on the W/F thread.
+    std::atomic<double> uiTuningOffset{0.0};
+    std::atomic<double> uiCentre{0.0};
+    std::atomic<bool> uiInvertIQ{false};
+    // W/F thread.
+    SpectrumFrame wfFrame;
+    std::atomic<int> frameZoom{-1};  // zoom of the latest frame
+    std::atomic<int> framesSinceView{0};      // frames since the last setView
+    std::atomic<bool> zoomHeaderSeen{false};  // a frame reported zoom or x_bin other than 0
+    std::atomic<bool> zoomUnsupported{false}; // this session stays at zoom 0
+    SeqClock seqClock;
+
+    // IQ window. intendedW: UI thread writes, the tune path reads.
+    std::atomic<double> intendedW{0.0};
+    // Last SND tune sent; guarded by iqTuneMtx (tune() may come from any
+    // thread).
+    std::mutex iqTuneMtx;
+    bool sentIqValid = false;
+    double sentIqFreq = 0.0;
+    double sentHwW = 0.0;
+    std::chrono::steady_clock::time_point lastIqSend{};
+    // A window move the server has not applied yet: set by sendIQTune(),
+    // consumed on the SND thread.
+    std::atomic<bool> pendingActive{false};
+    std::atomic<double> pendingW{0.0};
+    std::atomic<int64_t> pendingSinceTicks{0};
+    // SND thread: the link's input index of the next pushed sample is
+    // sndInputBase + sndPushed.
+    uint64_t sndInputBase = 0;
+    uint64_t sndPushed = 0;
 
     std::shared_ptr<KiwiSDRClient> client;
 };
@@ -631,5 +1078,12 @@ MOD_EXPORT void _DELETE_INSTANCE_(ModuleManager::Instance* instance) {
 }
 
 MOD_EXPORT void _END_() {
+    for (auto& [name, entry] : core::moduleManager.instances) {
+        if (entry.module.info != &_INFO_) { continue; }
+        auto* instance = static_cast<KiwiSDRSourceModule*>(entry.instance);
+        KiwiSDRSourceModule::stop(instance);
+        // A terminated receive loop can still need to be joined.
+        instance->kiwiSdrClient.stop();
+    }
     config.shutdown();
 }

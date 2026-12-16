@@ -2,8 +2,8 @@
 #include <gui/gui.h>
 #include "imgui.h"
 #include <imgui_internal.h>
+#include <imutils.h>
 #include <stdio.h>
-#include <thread>
 #include <complex>
 #include <gui/widgets/waterfall.h>
 #include <gui/widgets/frequency_select.h>
@@ -21,7 +21,9 @@
 #include <gui/menus/vfo_color.h>
 #include <gui/menus/module_manager.h>
 #include <gui/menus/android.h>
+#include <gui/menus/network.h>
 #include <gui/dialogs/credits.h>
+#include <gui/remote/browser.h>
 #ifdef __ANDROID__
 #include <android_backend.h>
 #endif
@@ -32,8 +34,10 @@
 #include <gui/widgets/snr_meter.h>
 #include <gui/tuner.h>
 #include <gui/if_sideband.h>
+#include <gui/ui_dispatcher.h>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace {
     void invalidateChildLayoutCache(ImGuiWindow* parent, const char* childName) {
@@ -97,6 +101,13 @@ void MainWindow::init() {
     gui::menu.registerEntry("Display", displaymenu::draw, NULL);
     gui::menu.registerEntry("VFO Color", vfo_color_menu::draw, NULL);
     gui::menu.registerEntry("Module Manager", module_manager_menu::draw, NULL);
+    // New for existing configs: append it collapsed rather than open.
+    {
+        bool known = false;
+        for (const auto& opt : gui::menu.order) { known = known || opt.name == "Network"; }
+        if (!known) { gui::menu.order.push_back({ "Network", false }); }
+    }
+    gui::menu.registerEntry("Network", networkmenu::draw, NULL);
 #ifdef __ANDROID__
     gui::menu.registerEntry("System", androidmenu::draw, NULL);
 #endif
@@ -204,6 +215,7 @@ void MainWindow::init() {
     ifsideband::init();
     vfo_color_menu::init();
     module_manager_menu::init();
+    networkmenu::init();
 #ifdef __ANDROID__
     androidmenu::init();
 #endif
@@ -216,15 +228,11 @@ void MainWindow::init() {
     // Read every field first and let go of the lock: applying them tunes the
     // source and steps the module manager, which reach for the config themselves.
     double frequency = 0.0;
-    bool stickyAutoRange = false;
     float rawMenuWidth = 250.0f;
     float rawFftHeight = 150.0f;
     bool centerTuning = false;
     {
         auto configAccess = core::configManager.read();
-        configAccess.tryGet("min", fftMin);
-        configAccess.tryGet("max", fftMax);
-        stickyAutoRange = configAccess.value("waterfallAutoRange", false);
         configAccess.tryGet("frequency", frequency);
         configAccess.tryGet("showMenu", showMenu);
         rawMenuWidth = configAccess.value("menuWidth", rawMenuWidth);
@@ -232,11 +240,7 @@ void MainWindow::init() {
         centerTuning = configAccess.value("centerTuning", false);
     }
 
-    autoRange.init(&fftMin, &fftMax, stickyAutoRange);
-    gui::waterfall.setFFTMin(fftMin);
-    gui::waterfall.setWaterfallMin(fftMin);
-    gui::waterfall.setFFTMax(fftMax);
-    gui::waterfall.setWaterfallMax(fftMax);
+    loadLevels("local", nullptr);
 
     startedWithMenuClosed = !showMenu;
 
@@ -261,7 +265,23 @@ void MainWindow::init() {
     tuningMode = centerTuning ? tuner::TUNER_MODE_CENTER : tuner::TUNER_MODE_NORMAL;
     gui::waterfall.VFOMoveSingleClick = (tuningMode == tuner::TUNER_MODE_CENTER);
 
-    // Correct the offset of all VFOs so that they fit on the screen
+    clampVFOsToSpan();
+
+    // Server zoom takes the zoom wheel and pinch while the provider has a
+    // ladder; otherwise the waterfall zooms its local view.
+    gui::waterfall.zoomOverride = [this](float steps) {
+        if (!serverZoom.active()) { return false; }
+        serverZoom.wheel(steps);
+        return true;
+    };
+
+    autostart = core::args["autostart"].b();
+    initComplete = true;
+
+    core::moduleManager.doPostInitAll();
+}
+
+void MainWindow::clampVFOsToSpan() {
     float finalBwHalf = gui::waterfall.getBandwidth() / 2.0;
     for (auto& [_name, _vfo] : gui::waterfall.vfos) {
         if (_vfo->lowerOffset < -finalBwHalf) {
@@ -273,11 +293,119 @@ void MainWindow::init() {
             continue;
         }
     }
+}
 
-    autostart = core::args["autostart"].b();
-    initComplete = true;
+void MainWindow::displaySpanConfirmed(double spanHz) {
+    serverZoom.confirm(spanHz);
+    bw = serverZoom.sliderPos();
+}
 
-    core::moduleManager.doPostInitAll();
+void MainWindow::loadLevels(const std::string& key, const SpectrumProvider* provider) {
+    levelsKey = key;
+    float min = fftMin;
+    float max = fftMax;
+    bool sticky = false;
+    bool stored = false;
+    {
+        auto configAccess = core::configManager.read();
+        auto levels = configAccess.section("waterfallLevels", key);
+        if (levels.exists()) {
+            stored = true;
+            levels.tryGet("min", min);
+            levels.tryGet("max", max);
+            sticky = levels.value("sticky", false);
+        }
+        else if (key == "local") {
+            // The global keys predate per-provider levels.
+            configAccess.tryGet("min", min);
+            configAccess.tryGet("max", max);
+            sticky = configAccess.value("waterfallAutoRange", false);
+        }
+        else if (provider) {
+            auto [defMin, defMax] = provider->defaultLevels();
+            min = defMin;
+            max = defMax;
+        }
+    }
+    fftMin = min;
+    fftMax = max;
+    autoRange.init(&fftMin, &fftMax, sticky, [this] { persistLevels(); });
+    gui::waterfall.setFFTMin(fftMin);
+    gui::waterfall.setWaterfallMin(fftMin);
+    gui::waterfall.setFFTMax(fftMax);
+    gui::waterfall.setWaterfallMax(fftMax);
+    if (!stored) { persistLevels(); }
+}
+
+void MainWindow::persistLevels() {
+    if (levelsKey.empty()) { return; }
+    auto configAccess = core::configManager.edit();
+    auto levels = configAccess.section("waterfallLevels", levelsKey);
+    levels.set("min", fftMin);
+    levels.set("max", fftMax);
+    levels.set("sticky", autoRange.sticky());
+}
+
+void MainWindow::spectrumProviderTick() {
+    SpectrumProvider* provider = sigpath::iqFrontEnd.spectrumProvider();
+    if (provider && !provider->available()) {
+        std::string reason = provider->unavailableReason();
+        spectrumNotice = "Server waterfall unavailable";
+        if (!reason.empty()) { spectrumNotice += ": " + reason; }
+        sigpath::iqFrontEnd.setSpectrumProvider(nullptr);
+        core::clearDisplaySpan();
+        sigpath::vfoManager.clearIQWindow();
+        provider = nullptr;
+    }
+    else if (provider) {
+        spectrumNotice.clear();
+    }
+
+    std::string key = provider ? provider->name() : std::string("local");
+    if (key != levelsKey) {
+        persistLevels();
+        loadLevels(key, provider);
+    }
+}
+
+void MainWindow::serverZoomTick() {
+    SpectrumProvider* provider = sigpath::iqFrontEnd.spectrumProvider();
+    if (!provider) {
+        serverZoom.setLadder({}, 0.0);
+        return;
+    }
+    serverZoom.setLadder(provider->zoomSpans(), gui::waterfall.getBandwidth());
+    double span = serverZoom.tick(ServerZoom::Clock::now());
+    if (span > 0.0) { provider->requestSpan(span); }
+}
+
+// UI thread, once per frame: draw a bounded batch of due provider frames
+// line, mapped onto the displayed span [C - S/2, C + S/2]. No provider, no
+// work.
+static void pumpSpectrumFrames() {
+    SpectrumProvider* provider = sigpath::iqFrontEnd.spectrumProvider();
+    if (!provider) { return; }
+
+    static SpectrumFrame frame;
+    static std::vector<float> line;
+    const auto now = std::chrono::steady_clock::now();
+    for (int i = 0; i < 4 && sigpath::iqFrontEnd.popSpectrum(frame, now); ++i) {
+        int size = provider->binCount();
+        if (size <= 0) { size = (int)frame.bins.size(); }
+        if (size <= 0) { continue; }
+        // A bin-count change invalidates history from the prior FFT size.
+        if (size != gui::waterfall.getRawFFTSize()) { gui::waterfall.setRawFFTSize(size); }
+
+        const double span = gui::waterfall.getBandwidth();
+        const double start = gui::waterfall.getCenterFrequency() - (span / 2.0);
+        line.resize((size_t)size);
+        if (!mapSpectrumFrame(frame, start, span, line.data(), size)) { continue; }
+
+        float* buf = gui::waterfall.getFFTBuffer();
+        if (!buf) { continue; }
+        std::copy(line.begin(), line.end(), buf);
+        gui::waterfall.pushFFT();
+    }
 }
 
 float* MainWindow::acquireFFTBuffer(void* ctx) {
@@ -343,10 +471,7 @@ void MainWindow::draw() {
         }
     }
 
-    ImGui::WaterfallVFO* vfo = NULL;
-    if (gui::waterfall.selectedVFO != "") {
-        vfo = gui::waterfall.vfos[gui::waterfall.selectedVFO];
-    }
+    ImGui::WaterfallVFO* vfo = gui::waterfall.getSelectedVFO();
 
     // Handle VFO movement
     if (vfo != NULL) {
@@ -369,6 +494,13 @@ void MainWindow::draw() {
 
     // Clears wtfVFO->centerOffsetChanged of all VFOs and updates DSP.
     sigpath::vfoManager.updateFromWaterfall(&gui::waterfall);
+    // After VFO moves and the re-centring they trigger, so a source that
+    // follows the VFOs sees the final state of this frame.
+    sigpath::sourceManager.uiTick();
+    sourcesTicked = true;
+    spectrumProviderTick();
+    serverZoomTick();
+    pumpSpectrumFrames();
 
     // Handle selection of another VFO
     if (gui::waterfall.selectedVFOChanged) {
@@ -435,7 +567,7 @@ void MainWindow::draw() {
     // whole row reads the same way.
     centerInRow(btnSize.y + 2.0f * toolbarButtonPadding);
     ImGui::PushID(ImGui::GetID("sdrpp_menu_btn"));
-    bool menuClicked = ImGui::ImageButton(icons::MENU, btnSize, ImVec2(0, 0), ImVec2(1, 1), toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol) || ImGui::IsKeyPressed(ImGuiKey_Menu, false);
+    bool menuClicked = ImGui::ImageButtonPadded("##btn", icons::MENU, btnSize, toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol) || ImGui::IsKeyPressed(ImGuiKey_Menu, false);
 #ifdef __ANDROID__
     // Hold the hamburger button to ask about exiting the app; a tap keeps
     // toggling the menu. The release after a long press must not toggle.
@@ -461,23 +593,24 @@ void MainWindow::draw() {
 
     ImGui::SameLine();
 
-    bool tmpPlaySate = playing;
-    if (playButtonLocked && !tmpPlaySate) { style::beginDisabled(); }
-    if (playing) {
+    const bool canStop = playbackRequested();
+    const bool playDisabled = playButtonLocked && !canStop;
+    if (playDisabled) { style::beginDisabled(); }
+    if (canStop) {
         ImGui::PushID(ImGui::GetID("sdrpp_stop_btn"));
-        if (ImGui::ImageButton(icons::STOP, btnSize, ImVec2(0, 0), ImVec2(1, 1), toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol) || ImGui::IsKeyPressed(ImGuiKey_End, false)) {
+        if (ImGui::ImageButtonPadded("##btn", icons::STOP, btnSize, toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol) || ImGui::IsKeyPressed(ImGuiKey_End, false)) {
             setPlayState(false);
         }
         ImGui::PopID();
     }
     else { // TODO: Might need to check if there even is a device
         ImGui::PushID(ImGui::GetID("sdrpp_play_btn"));
-        if (ImGui::ImageButton(icons::PLAY, btnSize, ImVec2(0, 0), ImVec2(1, 1), toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol) || ImGui::IsKeyPressed(ImGuiKey_End, false)) {
+        if (ImGui::ImageButtonPadded("##btn", icons::PLAY, btnSize, toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol) || ImGui::IsKeyPressed(ImGuiKey_End, false)) {
             setPlayState(true);
         }
         ImGui::PopID();
     }
-    if (playButtonLocked && !tmpPlaySate) { style::endDisabled(); }
+    if (playDisabled) { style::endDisabled(); }
 
     // Optional radio-sideband toggle for an SDR on a transceiver's IF (Display
     // menu). Placed before the flexible-width computation below, which starts
@@ -559,7 +692,7 @@ void MainWindow::draw() {
     if (showKeypadButton) {
         ImGui::SetCursorPosY(rowTop);
         ImGui::PushID(ImGui::GetID("sdrpp_freq_keypad_btn"));
-        if (ImGui::ImageButton(icons::KEYPAD, btnSize, ImVec2(0, 0), ImVec2(1, 1), toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol)) {
+        if (ImGui::ImageButtonPadded("##btn", icons::KEYPAD, btnSize, toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol)) {
             gui::freqSelect.openKeypad();
         }
         ImGui::PopID();
@@ -569,7 +702,7 @@ void MainWindow::draw() {
     ImGui::SetCursorPosY(rowTop);
     if (tuningMode == tuner::TUNER_MODE_CENTER) {
         ImGui::PushID(ImGui::GetID("sdrpp_ena_st_btn"));
-        if (ImGui::ImageButton(icons::CENTER_TUNING, btnSize, ImVec2(0, 0), ImVec2(1, 1), toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol)) {
+        if (ImGui::ImageButtonPadded("##btn", icons::CENTER_TUNING, btnSize, toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol)) {
             tuningMode = tuner::TUNER_MODE_NORMAL;
             gui::waterfall.VFOMoveSingleClick = false;
             core::configManager.edit().set("centerTuning", false);
@@ -578,7 +711,7 @@ void MainWindow::draw() {
     }
     else { // TODO: Might need to check if there even is a device
         ImGui::PushID(ImGui::GetID("sdrpp_dis_st_btn"));
-        if (ImGui::ImageButton(icons::NORMAL_TUNING, btnSize, ImVec2(0, 0), ImVec2(1, 1), toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol)) {
+        if (ImGui::ImageButtonPadded("##btn", icons::NORMAL_TUNING, btnSize, toolbarButtonPadding, ImVec4(0, 0, 0, 0), textCol)) {
             tuningMode = tuner::TUNER_MODE_CENTER;
             gui::waterfall.VFOMoveSingleClick = true;
             tuner::tune(tuner::TUNER_MODE_CENTER, gui::waterfall.selectedVFO, gui::freqSelect.frequency);
@@ -617,7 +750,7 @@ void MainWindow::draw() {
     // only happened to look centred at uiScale 1.
     ImGui::SetCursorPosX(ImGui::GetWindowSize().x - logoRightInset - logoSize);
     centerInRow(logoSize);
-    if (ImGui::ImageButton(icons::LOGO, ImVec2(logoSize, logoSize), ImVec2(0, 0), ImVec2(1, 1), 0)) {
+    if (ImGui::ImageButtonPadded("##sdrpp_logo_btn", icons::LOGO, ImVec2(logoSize, logoSize), 0.0f)) {
         showCredits = true;
     }
 
@@ -736,6 +869,12 @@ void MainWindow::draw() {
         }
     }
 
+    // The splitter is drawn into the Main window, so dragging it across the
+    // spectrum keeps Main hovered and the waterfall would react to the pointer
+    // behind the drag line. Set after the splitter handling above, which runs
+    // only while the controls are unlocked.
+    if (grabbingMenu) { lockWaterfallControls = true; }
+
     // Process menu keybinds
     displaymenu::checkKeybinds();
 
@@ -784,6 +923,17 @@ void MainWindow::draw() {
         if (ImGui::CollapsingHeader("Debug")) {
             ImGui::Text("Frame time: %.3f ms/frame", ImGui::GetIO().DeltaTime * 1000.0f);
             ImGui::Text("Framerate: %.1f FPS", ImGui::GetIO().Framerate);
+            if (auto queue = gui::uiDispatcher().diagnostics()) {
+                using Milliseconds = std::chrono::duration<double, std::milli>;
+                ImGui::Text("UI queue: %zu pending, %zu peak, %.2f ms oldest",
+                            queue->pending, queue->highWaterMark, Milliseconds(queue->oldestQueuedAge).count());
+                ImGui::Text("UI work: %.2f ms last pump, %.2f ms peak task, %.2f ms peak wait",
+                            Milliseconds(queue->lastDrain).count(), Milliseconds(queue->maxTask).count(),
+                            Milliseconds(queue->maxQueueDelay).count());
+                ImGui::Text("UI tasks: %llu rejected, %llu failed, %llu budget yields",
+                            (unsigned long long)queue->rejected, (unsigned long long)queue->failed,
+                            (unsigned long long)queue->budgetYields);
+            }
             ImGui::Text("Center Frequency: %.0f Hz", gui::waterfall.getCenterFrequency());
             ImGui::Text("Source name: %s", sourceName.c_str());
             ImGui::Checkbox("Show demo window", &demoWindow);
@@ -876,7 +1026,7 @@ void MainWindow::draw() {
         // accumulate and only tune on whole steps. The accumulator is
         // cleared outside the FFT/waterfall area (and while Ctrl-zooming)
         // so partial scrolls elsewhere can't discharge into a tune later.
-        if (!ImGui::GetIO().KeyCtrl && (gui::waterfall.mouseInFFT || gui::waterfall.mouseInWaterfall)) {
+        if (!ImGui::IsPhysicalCtrlDown() && (gui::waterfall.mouseInFFT || gui::waterfall.mouseInWaterfall)) {
             wheelAccum += ImGui::GetIO().MouseWheel;
         }
         else {
@@ -946,7 +1096,7 @@ void MainWindow::draw() {
     }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("Exit##sdrpp_exit_confirm", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextUnformatted(playing ? "Stop the radio and exit the application?" : "Exit the application?");
+        ImGui::TextUnformatted(playbackRequested() ? "Stop the radio and exit the application?" : "Exit the application?");
         ImGui::Spacing();
         ImVec2 exitBtnSize(style::dp(120.0f), 0.0f);
         if (ImGui::Button("Cancel##sdrpp_exit_cancel", exitBtnSize)) {
@@ -962,7 +1112,29 @@ void MainWindow::draw() {
     }
 #endif
 
+    // The shared remote-receiver browser, opened from the Source menu or a
+    // network source's Browse button. Drawn here so it stays open whatever
+    // the menu column does.
+    remote::drawBrowser();
+
+    const ImVec2 statusPosition(ImGui::GetWindowPos().x + ImGui::GetWindowWidth() * 0.5f,
+                                ImGui::GetWindowPos().y + rowTop + style::topBarRowHeight() + style::dp(8));
+    const float statusWidth = std::clamp(ImGui::GetWindowWidth() - style::dp(32), 1.0f, style::dp(420));
     ImGui::End();
+
+    if (playbackPending || (!playbackFailure.empty() && std::chrono::steady_clock::now() < playbackFailureUntil)) {
+        ImGui::SetNextWindowPos(statusPosition, ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+        ImGui::SetNextWindowBgAlpha(0.92f);
+        constexpr auto flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration |
+                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
+                               ImGuiWindowFlags_NoFocusOnAppearing;
+        if (ImGui::Begin("##playback_status", nullptr, flags)) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + statusWidth);
+            ImGui::TextUnformatted(playbackPending ? "Starting..." : playbackFailure.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::End();
+    }
 
     if (showCredits) {
         showCredits = credits::show();
@@ -1058,11 +1230,19 @@ void MainWindow::drawWaterfallControls(ImGui::WaterfallVFO* vfo, const ImVec4& t
     centerFor(ImGui::CalcTextSize("Zoom").x);
     ImGui::TextUnformatted("Zoom");
     centerFor(sliderW);
+    // With server zoom the slider shows and picks a rung of the ladder.
+    const bool serverZoomActive = serverZoom.active();
+    if (serverZoomActive) { bw = serverZoom.sliderPos(); }
     bool zoomSliderChanged = ImGui::VSliderFloat("##_7_", wfSliderSize, &bw, 1.0, 0.0, "");
     // Applies to the last submitted item: keeps wheel events over the slider
     // from scrolling the child window under it.
-    ImGui::SetItemUsingMouseWheel();
-    if (zoomSliderChanged) {
+    ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
+    if (zoomSliderChanged && serverZoomActive) {
+        double span = serverZoom.slider(bw);
+        SpectrumProvider* provider = sigpath::iqFrontEnd.spectrumProvider();
+        if (span > 0.0 && provider) { provider->requestSpan(span); }
+    }
+    else if (zoomSliderChanged) {
         double factor = (double)bw * (double)bw;
 
         // Map 0.0 -> 1.0 to 1000.0 -> bandwidth
@@ -1086,12 +1266,10 @@ void MainWindow::drawWaterfallControls(ImGui::WaterfallVFO* vfo, const ImVec4& t
     ImGui::TextUnformatted("Range");
     centerFor(sliderW);
     bool rangeSliderChanged = ImGui::VSliderFloat("##_8_", wfSliderSize, &wfRange, WaterfallAutoRange::RANGE_MIN, WaterfallAutoRange::RANGE_MAX, "");
-    ImGui::SetItemUsingMouseWheel();
+    ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
     if (rangeSliderChanged) {
         fftMax = fftMin + wfRange;
-        auto configAccess = core::configManager.edit();
-        configAccess.set("min", fftMin);
-        configAccess.set("max", fftMax);
+        persistLevels();
     }
 
     if (sliderSeparators) ImGui::NewLine();
@@ -1107,14 +1285,12 @@ void MainWindow::drawWaterfallControls(ImGui::WaterfallVFO* vfo, const ImVec4& t
         ImGui::TextUnformatted("Ref");
         centerFor(sliderW);
         bool refSliderChanged = ImGui::VSliderFloat("##_9_", wfSliderSize, &wfRef, WaterfallAutoRange::REF_MIN, WaterfallAutoRange::REF_MAX, "");
-        ImGui::SetItemUsingMouseWheel();
+        ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
         if (refSliderChanged) {
             float range = fftMax - fftMin; // keep the user's Range, slide the window
             fftMin = wfRef;
             fftMax = wfRef + range;
-            auto configAccess = core::configManager.edit();
-            configAccess.set("min", fftMin);
-            configAccess.set("max", fftMax);
+            persistLevels();
         }
         ImGui::EndDisabled();
 
@@ -1129,21 +1305,68 @@ void MainWindow::drawWaterfallControls(ImGui::WaterfallVFO* vfo, const ImVec4& t
     ImGui::EndChild();
 }
 
+void MainWindow::runOnUiThread(std::function<void()> action) {
+    auto& dispatcher = gui::uiDispatcher();
+    if (dispatcher.isUiThread()) {
+        action();
+    }
+    else if (!dispatcher.post(std::move(action))) {
+        flog::warn("UI task rejected");
+    }
+}
+
 void MainWindow::setPlayState(bool _playing) {
-    if (_playing == playing) { return; }
+    if (!gui::uiDispatcher().isUiThread()) {
+        runOnUiThread([this, _playing] { setPlayState(_playing); });
+        return;
+    }
+    if (_playing == playbackRequested()) { return; }
     if (_playing) {
+        playbackFailure.clear();
         sigpath::iqFrontEnd.flushInputBuffer();
         sigpath::sourceManager.start();
         sigpath::sourceManager.tune(gui::waterfall.getCenterFrequency());
-        playing = true;
-        onPlayStateChange.emit(true);
+        if (!playbackPending) {
+            playing = true;
+            onPlayStateChange.emit(true);
+        }
     }
     else {
-        playing = false;
-        onPlayStateChange.emit(false);
+        playbackPending = false;
+        if (playing.exchange(false)) { onPlayStateChange.emit(false); }
         sigpath::sourceManager.stop();
         sigpath::iqFrontEnd.flushInputBuffer();
     }
+}
+
+void MainWindow::serviceSourcesWithoutFrame() {
+    if (!sourcesTicked) { sigpath::sourceManager.uiTick(); }
+    sourcesTicked = false;
+}
+
+bool MainWindow::playbackRequested() const {
+    return playing || playbackPending;
+}
+
+void MainWindow::deferPlaybackStart() {
+    playbackPending = true;
+}
+
+void MainWindow::confirmPlaybackStarted() {
+    if (!playbackPending) { return; }
+    playbackPending = false;
+    playing = true;
+    onPlayStateChange.emit(true);
+}
+
+void MainWindow::reportPlaybackFailure(std::string reason) {
+    setPlayState(false);
+    playbackFailure = std::move(reason);
+    playbackFailureUntil = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+}
+
+void MainWindow::clearPlaybackFailure() {
+    playbackFailure.clear();
 }
 
 void MainWindow::setViewBandwidthSlider(float bandwidth) {

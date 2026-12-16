@@ -4,8 +4,7 @@
 #include <cstring>
 #include <cmath>
 #include <utils/flog.h>
-#include <core.h>
-#include <signal_path/signal_path.h>
+#include <utils/proxy_socket.h>
 #include <utils/proto/pbkdf2_sha256.h>
 
 using namespace std::chrono_literals;
@@ -19,6 +18,16 @@ namespace {
     // Dead-link watchdog for heartbeat-capable servers, which send traffic at
     // least every 5 s. Mirrors the server's own HEARTBEAT_TIMEOUT.
     constexpr int LINK_TIMEOUT_MS = 15000;
+
+    std::string incompatibleServerMessage(const server::HelloPayload* peer = nullptr) {
+        std::string message = "Incompatible SDRIAK server. ";
+        if (peer) {
+            message += "The server reports protocol " + std::to_string(peer->protocolMajor) +
+                       "." + std::to_string(peer->protocolMinor) + ". ";
+        }
+        return message + "This client requires protocol " + std::to_string(server::SERVER_PROTOCOL_MAJOR) +
+               ". Update the client and server to matching SDRIAK builds.";
+    }
 }
 
 namespace server {
@@ -83,6 +92,7 @@ namespace server {
         decompIn.clearWriteStop();
         decomp.init(&decompIn);
         chain.init(&decomp.out, output);
+        chain.setSampleRate(receivedState.sampleRate);
         chain.setPrebufferMsec(rxPrebufferMsec, false, false);
         decomp.start();
         chain.start();
@@ -90,8 +100,15 @@ namespace server {
         // Start worker thread
         workerThread = std::thread(&Client::worker, this);
 
-        int res = hello(authKey, cancellation);
-        if (res == 0) { res = getUI(cancellation); }
+        int res;
+        try {
+            res = hello(authKey, cancellation);
+            if (res == 0) { res = getUI(cancellation); }
+        }
+        catch (...) {
+            close();
+            throw;
+        }
         if (res < 0) {
             // Close client
             close();
@@ -103,7 +120,9 @@ namespace server {
             case CONN_ERR_BUSY:
                 throw std::runtime_error("Server busy");
             case CONN_ERR_PROTOCOL:
-                throw std::runtime_error("Incompatible SDRIAK server protocol");
+                throw std::runtime_error("Could not read the SDRIAK server handshake");
+            case CONN_ERR_INVALID_MENU:
+                throw std::runtime_error(unreadableSourceMenu);
             case CONN_ERR_AUTH:
                 throw std::runtime_error("Authentication failed");
             case CONN_ERR_CANCELLED:
@@ -118,111 +137,164 @@ namespace server {
         close();
     }
 
-    void Client::showMenu() {
-        std::string diffId = "";
-        SmGui::DrawListElem diffValue;
-        bool syncRequired = false;
-        {
-            std::lock_guard<std::mutex> lck(dlMtx);
-            dl.draw(diffId, diffValue, syncRequired);
+    static int menuSource(const SmGui::DrawList& menu) {
+        const auto& elements = menu.elements;
+        for (size_t i = 0; i + 2 < elements.size(); ++i) {
+            if (elements[i].type == SmGui::DRAW_LIST_ELEM_TYPE_DRAW_STEP && elements[i].step == SmGui::DRAW_STEP_COMBO &&
+                elements[i + 1].str == SERVER_SOURCE_SELECTOR_ID) {
+                return elements[i + 2].i;
+            }
         }
+        return -1;
+    }
 
-        if (!diffId.empty()) {
-            // Save ID
-            SmGui::DrawListElem elemId;
-            elemId.type = SmGui::DRAW_LIST_ELEM_TYPE_STRING;
-            elemId.str = diffId;
+    std::optional<Client::MenuAction> Client::drawMenu(bool waitingForSync, bool sourceSelectionLocked, bool startupLocked) {
+        MenuAction action{};
+        if (!waitingForSync) { pendingMenu.tryTake(displayedMenu); }
+        displayedMenu.draw(action.id, action.value, action.syncRequired, waitingForSync, &action.event,
+                           sourceSelectionLocked ? SERVER_SOURCE_SELECTOR_ID : nullptr, startupEdits, startupLocked);
+        if (action.id.empty()) { return std::nullopt; }
+        if (displayedMenu.startupActionPrerequisites(action.id)) {
+            action.startupAction = true;
+            action.startupSource = menuSource(displayedMenu);
+        }
+        return action;
+    }
 
-            auto sendUIAction = [&]() {
-                std::lock_guard lck(sendMtx);
-                int size = 0;
-                s_cmd_data[size++] = syncRequired;
-                size += SmGui::DrawList::storeItem(elemId, &s_cmd_data[size], SERVER_MAX_PACKET_SIZE - size);
-                size += SmGui::DrawList::storeItem(diffValue, &s_cmd_data[size], SERVER_MAX_PACKET_SIZE - size);
-                sendCommandLocked(COMMAND_UI_ACTION, size);
-            };
+    void Client::rejectStartupEdit(const MenuAction& action) {
+        if (action.startupSource == menuSource(displayedMenu)) {
+            startupEdits.markRejected(action.id, action.value, action.rejection);
+        }
+    }
 
-            if (syncRequired) {
-                flog::warn("Action requires resync");
-                auto waiter = awaitCommandAck(COMMAND_UI_ACTION);
-                sendUIAction();
-                if (waiter->await(PROTOCOL_TIMEOUT_MS)) {
-                    const auto& payload = waiter->data();
-                    std::lock_guard lck(dlMtx);
-                    dl.load((void*)payload.data(), (int)payload.size());
-                }
+    std::string Client::collectStartupEdits(std::vector<MenuAction>& actions, bool readyOnly, const MenuAction* pendingAction) {
+        if (!pendingAction && startupEdits.empty()) { return {}; }
+        pendingMenu.tryTake(displayedMenu);
+        const int source = menuSource(displayedMenu);
+        const std::vector<std::string>* prerequisites = nullptr;
+        if (pendingAction) {
+            prerequisites = displayedMenu.startupActionPrerequisites(pendingAction->id);
+            if (!prerequisites || pendingAction->startupSource != source) {
+                return "Connect is no longer available. Review the current source settings.";
+            }
+        }
+        std::vector<SmGui::StartupChange> changes;
+        if (auto error = startupEdits.collect(displayedMenu, changes, readyOnly, prerequisites); !error.empty()) { return error; }
+        for (auto& change : changes) {
+            const bool typed = displayedMenu.isTypedStartupControl(change.id);
+            actions.push_back({std::move(change.id), std::move(change.value), true, false, source, 0, typed, {}});
+        }
+        return {};
+    }
+
+    std::shared_ptr<PacketWaiter> Client::sendMenuAction(MenuAction action) {
+        SmGui::DrawListElem id{};
+        id.type = SmGui::DRAW_LIST_ELEM_TYPE_STRING;
+        id.str = std::move(action.id);
+        std::lock_guard lock(sendMtx);
+        constexpr int capacity = SERVER_MAX_PACKET_SIZE - sizeof(PacketHeader) - sizeof(CommandHeader);
+        auto command = COMMAND_UI_ACTION;
+        int offset = 1;
+        if (action.startupAction || action.typedStartup) {
+            command = action.startupAction ? COMMAND_RUN_STARTUP_ACTION : COMMAND_SET_STARTUP_CONTROL;
+            const int32_t source = action.startupSource.value();
+            memcpy(s_cmd_data, &source, sizeof source);
+            offset = sizeof source;
+        }
+        else { s_cmd_data[0] = action.syncRequired; }
+        const int idSize = SmGui::DrawList::storeItem(id, s_cmd_data + offset, capacity - offset);
+        if (idSize < 0) { throw std::runtime_error("Could not encode remote menu action"); }
+        int valueSize = 0;
+        if (!action.startupAction) {
+            valueSize = SmGui::DrawList::storeItem(action.value, s_cmd_data + offset + idSize, capacity - offset - idSize);
+            if (valueSize < 0) { throw std::runtime_error("Could not encode remote menu value"); }
+        }
+        auto waiter = action.syncRequired ? awaitCommandAck(command) : nullptr;
+        if (sendCommandLocked(command, offset + idSize + valueSize)) { return waiter; }
+        if (waiter) { forgetCommandAck(waiter); }
+        return nullptr;
+    }
+
+    std::shared_ptr<PacketWaiter> Client::requestMenu() {
+        auto waiter = awaitCommandAck(COMMAND_GET_UI);
+        if (sendCommand(COMMAND_GET_UI, 0)) { return waiter; }
+        forgetCommandAck(waiter);
+        return nullptr;
+    }
+
+    bool Client::applyMenu(const std::vector<uint8_t>& payload, MenuAction* startup, bool* accepted) {
+        if (payload.empty()) { return false; }
+        int offset = 0;
+        if (startup && (startup->typedStartup || startup->startupAction)) {
+            SmGui::DrawListElem result{};
+            offset = SmGui::DrawList::loadItem(result, payload.data(), static_cast<int>(payload.size()));
+            if (offset <= 0 || result.type != SmGui::DRAW_LIST_ELEM_TYPE_STRING || result.str.size() > SERVER_SOURCE_ERROR_MAX_BYTES) {
+                return false;
+            }
+            startup->rejection = std::move(result.str);
+        }
+        SmGui::DrawList updated;
+        if (updated.load(payload.data() + offset, static_cast<int>(payload.size()) - offset) < 0) { return false; }
+        const auto& elements = updated.elements;
+        menuControls.clear();
+        for (size_t i = 0; i + 1 < elements.size(); ++i) {
+            if (elements[i].type != SmGui::DRAW_LIST_ELEM_TYPE_DRAW_STEP) { continue; }
+            switch (elements[i].step) {
+            case SmGui::DRAW_STEP_COMBO:
+            case SmGui::DRAW_STEP_BUTTON:
+            case SmGui::DRAW_STEP_RADIO_BUTTON:
+            case SmGui::DRAW_STEP_SLIDER_INT:
+            case SmGui::DRAW_STEP_SLIDER_FLOAT_WITH_STEPS:
+            case SmGui::DRAW_STEP_INPUT_INT:
+            case SmGui::DRAW_STEP_BOUNDED_STARTUP_INT:
+            case SmGui::DRAW_STEP_STARTUP_CONTROL:
+            case SmGui::DRAW_STEP_STARTUP_ACTION:
+            case SmGui::DRAW_STEP_CHECKBOX:
+            case SmGui::DRAW_STEP_SLIDER_FLOAT:
+            case SmGui::DRAW_STEP_INPUT_TEXT:
+            case SmGui::DRAW_STEP_INPUT_FLOAT:
+            case SmGui::DRAW_STEP_INPUT_DOUBLE:
+                menuControls.insert(elements[i + 1].str);
+                break;
+            default:
+                break;
+            }
+        }
+        const int source = menuSource(updated);
+        if (source >= 0) { selectedRemoteSource = source; }
+        if (startup && accepted) {
+            const auto* value = updated.startupValue(startup->id);
+            *accepted = false;
+            if (startup->startupAction) {
+                *accepted = startup->startupSource == source && startup->rejection.empty();
+            }
+            else if (startup->startupSource == source && value && value->type == startup->value.type) {
+                if (startup->typedStartup) { *accepted = startup->rejection.empty() && updated.isTypedStartupControl(startup->id); }
                 else {
-                    // Drop the abandoned waiter, otherwise a late ACK for this
-                    // request would be delivered to a later same-command waiter.
-                    forgetCommandAck(waiter);
-                    flog::error("Timeout out after asking for UI");
+                    switch (value->type) {
+                    case SmGui::DRAW_LIST_ELEM_TYPE_INT: *accepted = value->i == startup->value.i; break;
+                    case SmGui::DRAW_LIST_ELEM_TYPE_BOOL: *accepted = value->b == startup->value.b; break;
+                    case SmGui::DRAW_LIST_ELEM_TYPE_STRING: *accepted = value->str == startup->value.str; break;
+                    default: break;
+                    }
                 }
-                flog::warn("Resync done");
-            }
-            else {
-                flog::warn("Action does not require resync");
-                sendUIAction();
             }
         }
+        pendingMenu.publish(std::move(updated));
+        return true;
     }
 
-    void Client::syncRemoteState(bool force) {
-        // Consume the dirty flags before snapshotting, so an update the
-        // worker publishes in between is not lost: it sets the flag again
-        // and the next frame picks it up.
-        bool applySamplerate = samplerateDirty.exchange(false) || force;
-        bool applyLimits = tuningLimitsDirty.exchange(false) || force;
-        if (!applySamplerate && !applyLimits) { return; }
-
-        double samplerate;
-        bool limitsEnabled;
-        double limitMin, limitMax;
-        {
-            std::lock_guard lck(pushedStateMtx);
-            samplerate = currentSampleRate;
-            limitsEnabled = remoteTuningLimitsEnabled;
-            limitMin = remoteTuningLimitMin;
-            limitMax = remoteTuningLimitMax;
-        }
-
-        // Apply outside the mutex: setInputSampleRate reconfigures the DSP
-        // chain and setTuningLimits touches GUI state.
-        if (applySamplerate) {
-            core::setInputSampleRate(samplerate);
-        }
-        if (applyLimits) {
-            if (limitsEnabled) {
-                // Native domain; the local SourceManager shifts by the local
-                // tuning offset before constraining gui::freqSelect.
-                sigpath::sourceManager.setTuningLimits(limitMin, limitMax);
-            }
-            else {
-                sigpath::sourceManager.clearTuningLimits();
-            }
-        }
-    }
-
-    void Client::setFrequency(double freq) {
-        if (!isOpen()) { return; }
-        // Register the waiter before sending, so an ACK arriving right away
-        // cannot be missed.
+    std::shared_ptr<PacketWaiter> Client::sendFrequency(double freq) {
+        if (!isOpen()) { return nullptr; }
         auto waiter = awaitCommandAck(COMMAND_SET_FREQUENCY);
-        {
-            std::lock_guard lck(sendMtx);
-            // memcpy: s_cmd_data is not 8-byte aligned (header offsets).
-            memcpy(s_cmd_data, &freq, sizeof(double));
-            sendCommandLocked(COMMAND_SET_FREQUENCY, sizeof(double));
-        }
-        if (!waiter->await(PROTOCOL_TIMEOUT_MS)) { forgetCommandAck(waiter); }
-    }
-
-    double Client::getSampleRate() {
-        std::lock_guard lck(pushedStateMtx);
-        return currentSampleRate;
+        std::lock_guard lock(sendMtx);
+        memcpy(s_cmd_data, &freq, sizeof(freq));
+        if (sendCommandLocked(COMMAND_SET_FREQUENCY, sizeof(freq))) { return waiter; }
+        forgetCommandAck(waiter);
+        return nullptr;
     }
 
     void Client::applyRxPrebufferModeLocked(bool resetBuffer) {
-        chain.setSampleRate(currentSampleRate);
         // The chain runs from the constructor until close(), so the mode
         // switch is always live here.
         chain.setPrebufferMsec(rxPrebufferMsec, resetBuffer, true);
@@ -243,7 +315,7 @@ namespace server {
     }
 
     void Client::setRxPrebufferMsec(int msec) {
-        std::lock_guard lck(pushedStateMtx);
+        std::lock_guard lck(bufferMtx);
         rxPrebufferMsec = std::clamp(msec, 0, MAX_RX_PREBUFFER_MSEC);
         applyRxPrebufferModeLocked(true);
     }
@@ -253,24 +325,32 @@ namespace server {
         return chain.getPercentFull();
     }
 
-    void Client::start() {
-        if (!isOpen()) { return; }
-        {
-            std::lock_guard lck(pushedStateMtx);
-            applyRxPrebufferModeLocked(true);
-        }
-        sendCommand(COMMAND_START, 0);
-        getUI();
+    void Client::prepareStream() {
+        std::lock_guard lock(bufferMtx);
+        applyRxPrebufferModeLocked(true);
     }
 
-    void Client::stop() {
-        if (!isOpen()) { return; }
+    bool Client::startStream(uint64_t playbackId) {
+        std::lock_guard lock(sendMtx);
+        acceptingIqFor = playbackId;
+        int size = 0;
+        if (recoverableSourceErrors) {
+            memcpy(s_cmd_data, &playbackId, sizeof(playbackId));
+            size = sizeof(playbackId);
+        }
+        if (sendCommandLocked(COMMAND_START, size)) { return true; }
+        acceptingIqFor = 0;
+        return false;
+    }
+
+    void Client::stopStream() {
+        stopAcceptingIq();
         sendCommand(COMMAND_STOP, 0);
-        getUI();
     }
 
     void Client::close() {
         // Stop worker
+        stopAcceptingIq();
         decompIn.stopWriter();
         if (sock) { sock->close(); }
         if (workerThread.joinable()) { workerThread.join(); }
@@ -283,6 +363,61 @@ namespace server {
 
     bool Client::isOpen() {
         return sock && sock->isOpen();
+    }
+
+    void Client::stopAcceptingIq() {
+        {
+            std::lock_guard lock(bufferMtx);
+            acceptingIqFor = 0;
+        }
+        sampleRateApplied.notify_all();
+    }
+
+    void Client::setReceiveSampleRate(double rate) {
+        {
+            std::lock_guard lock(bufferMtx);
+            // The socket reader owns this transition and cannot feed the
+            // decoder while we discard its old-rate input and prebuffer.
+            decomp.stop();
+            chain.stop();
+            decompIn.flush();
+            chain.discardUnreadInput();
+            chain.setSampleRate(rate);
+            decomp.start();
+            chain.start();
+        }
+        receivedState.sampleRate = rate;
+        ++receivedState.rateRevision;
+        pendingState.publish(receivedState);
+    }
+
+    void Client::acknowledgeSampleRate(uint64_t revision) {
+        if (appliedRateRevision.load() >= revision) { return; }
+        {
+            std::lock_guard lock(bufferMtx);
+            appliedRateRevision = std::max(appliedRateRevision.load(), revision);
+        }
+        sampleRateApplied.notify_all();
+    }
+
+    bool Client::publishIq(size_t size, uint64_t playbackId) {
+        uint16_t sampleType;
+        memcpy(&sampleType, decompIn.writeBuf + 2, sizeof(sampleType));
+        const int width = dsp::compression::SampleStreamDecompressor::bytesPerSample(sampleType);
+        if (!width || size - SAMPLE_STREAM_HEADER_SIZE < size_t(width)) { return true; }
+        const auto revision = receivedState.rateRevision;
+        if (appliedRateRevision.load() < revision) {
+            // Hold the first new-rate block in the decoder's write buffer.
+            // Stop and disconnect also release this wait.
+            std::unique_lock lock(bufferMtx);
+            sampleRateApplied.wait(lock, [&] {
+                return appliedRateRevision.load() >= revision || acceptingIqFor.load() != playbackId;
+            });
+        }
+        if (acceptingIqFor.load() != playbackId) { return true; }
+        if (!decompIn.swap(static_cast<int>(size))) { return false; }
+        ++receivedIq;
+        return true;
     }
 
     void Client::worker() {
@@ -323,9 +458,8 @@ namespace server {
             bytes += r_pkt_hdr->size;
             const size_t payloadSize = (size_t)r_pkt_hdr->size - sizeof(PacketHeader);
 
-            // Decode packet. Worker discipline: only parse and cache into
-            // mutex-protected client state; SourceManager/GUI applies happen
-            // on the GUI thread via syncRemoteState().
+            // The receiver merges the server's fields into a complete
+            // record. The selected source owner applies the published state.
             if (r_pkt_hdr->type == PACKET_TYPE_COMMAND) {
                 if (r_pkt_hdr->size < sizeof(PacketHeader) + sizeof(CommandHeader)) {
                     flog::error("Invalid command packet size from server: {0}", r_pkt_hdr->size);
@@ -346,13 +480,14 @@ namespace server {
                     if (!std::isfinite(samplerate) || samplerate <= 0.0 || samplerate > MAX_SERVER_SAMPLERATE) {
                         flog::error("Ignoring invalid samplerate from server: {0}", samplerate);
                     }
-                    else {
-                        {
-                            std::lock_guard lck(pushedStateMtx);
-                            currentSampleRate = samplerate;
-                            chain.setSampleRate(samplerate);
+                    else if (receivedState.sampleRate != samplerate) {
+                        try {
+                            setReceiveSampleRate(samplerate);
                         }
-                        samplerateDirty = true;
+                        catch (const std::exception& e) {
+                            flog::error("Could not apply SDRIAK server sample rate: {}", e.what());
+                            break;
+                        }
                     }
                 }
                 else if (r_cmd_hdr->cmd == COMMAND_SET_TUNING_LIMITS && r_pkt_hdr->size == sizeof(PacketHeader) + sizeof(CommandHeader) + 1 + 2 * sizeof(double)) {
@@ -367,14 +502,15 @@ namespace server {
                         flog::error("Ignoring invalid tuning limits from server: [{0}, {1}]", limitMin, limitMax);
                     }
                     else {
-                        {
-                            std::lock_guard lck(pushedStateMtx);
-                            remoteTuningLimitsEnabled = enabled;
-                            remoteTuningLimitMin = limitMin;
-                            remoteTuningLimitMax = limitMax;
+                        const auto limits = enabled ? std::optional<TuningLimits>{{limitMin, limitMax}} : std::nullopt;
+                        if (!(receivedState.limits == limits)) {
+                            receivedState.limits = limits;
+                            pendingState.publish(receivedState);
                         }
-                        tuningLimitsDirty = true;
                     }
+                }
+                else if (r_cmd_hdr->cmd == COMMAND_UI_INVALIDATED && payloadSize == sizeof(CommandHeader)) {
+                    menuInvalidated = true;
                 }
                 else if (r_cmd_hdr->cmd == COMMAND_DISCONNECT) {
                     flog::error("Asked to disconnect by the server");
@@ -420,10 +556,14 @@ namespace server {
                     flog::error("Invalid baseband packet size from server: {0}", payloadSize);
                     break;
                 }
+                const auto playbackId = acceptingIqFor.load();
+                if (!playbackId) { continue; }
                 memcpy(decompIn.writeBuf, r_pkt_data, payloadSize);
-                if (!decompIn.swap((int)payloadSize)) { break; }
+                if (!publishIq(payloadSize, playbackId)) { break; }
             }
             else if (r_pkt_hdr->type == PACKET_TYPE_BASEBAND_COMPRESSED) {
+                const auto playbackId = acceptingIqFor.load();
+                if (!playbackId) { continue; }
                 size_t outCount = ZSTD_decompressDCtx(dctx.get(), decompIn.writeBuf, (size_t)DECOMP_INPUT_BUFFER_SIZE, r_pkt_data, payloadSize);
                 if (ZSTD_isError(outCount)) {
                     flog::error("Failed to decompress server baseband packet: {0}", ZSTD_getErrorName(outCount));
@@ -433,12 +573,35 @@ namespace server {
                     flog::error("Invalid decompressed baseband size from server: {0}", outCount);
                     break;
                 }
-                if (outCount) {
-                    if (!decompIn.swap((int)outCount)) { break; }
-                }
+                if (outCount && !publishIq(outCount, playbackId)) { break; }
             }
             else if (r_pkt_hdr->type == PACKET_TYPE_ERROR) {
                 uint8_t err = (r_pkt_hdr->size > sizeof(PacketHeader)) ? r_pkt_data[0] : ERROR_INVALID_PACKET;
+                if (err == ERROR_UPSTREAM_SOURCE_FAILED && protocolReady) {
+                    uint64_t playbackId = 0;
+                    size_t offset = 1;
+                    if (recoverableSourceErrors) {
+                        offset += sizeof(playbackId);
+                        if (payloadSize < offset || payloadSize > offset + SERVER_SOURCE_ERROR_MAX_BYTES) { break; }
+                        memcpy(&playbackId, r_pkt_data + 1, sizeof(playbackId));
+                        if (!playbackId) { break; }
+                    }
+                    std::string message = "The upstream SDR source failed";
+                    if (payloadSize > offset && payloadSize <= offset + SERVER_SOURCE_ERROR_MAX_BYTES) {
+                        message += ": ";
+                        message.append(reinterpret_cast<const char*>(r_pkt_data + offset), payloadSize - offset);
+                    }
+                    if (playbackId) {
+                        auto expected = playbackId;
+                        if (acceptingIqFor.compare_exchange_strong(expected, 0)) {
+                            pendingSourceFailure.publish({playbackId, std::move(message)});
+                        }
+                        continue;
+                    }
+                    upstreamErrorMessage = std::move(message);
+                    hasUpstreamError = true;
+                    break;
+                }
                 flog::error("SDRIAK Server Error: {0}", err);
                 if (err == ERROR_AUTH_REQUIRED || err == ERROR_AUTH_FAILED) {
                     authFailed = true;
@@ -446,6 +609,7 @@ namespace server {
                     cancelAllWaiters();
                 }
                 if (!protocolReady.load() && (err == ERROR_PROTOCOL_MISMATCH || err == ERROR_INVALID_COMMAND)) {
+                    helloRejected = true;
                     cancelAllWaiters();
                 }
             }
@@ -470,7 +634,9 @@ namespace server {
         auto waiter = awaitCommandAck(COMMAND_HELLO);
         {
             std::lock_guard lck(sendMtx);
-            HelloPayload hello = makeHelloPayload(SERVER_PROTOCOL_CAP_HEARTBEAT | SERVER_PROTOCOL_CAP_AUTH);
+            HelloPayload hello = makeHelloPayload(SERVER_PROTOCOL_CAP_HEARTBEAT | SERVER_PROTOCOL_CAP_AUTH |
+                                                   SERVER_PROTOCOL_CAP_SOURCE_ERROR | SERVER_PROTOCOL_CAP_MENU_INVALIDATION |
+                                                    SERVER_PROTOCOL_CAP_RECOVERABLE_SOURCE_ERROR | SERVER_PROTOCOL_CAP_BOUNDED_STARTUP_INT);
             memcpy(s_cmd_data, &hello, sizeof(hello));
             sendCommandLocked(COMMAND_HELLO, sizeof(hello));
         }
@@ -479,6 +645,7 @@ namespace server {
             forgetCommandAck(waiter);
             if (cancellation && cancellation->load()) { return CONN_ERR_CANCELLED; }
             if (serverBusy) { return CONN_ERR_BUSY; }
+            if (helloRejected) { throw std::runtime_error(incompatibleServerMessage()); }
             return CONN_ERR_PROTOCOL;
         }
 
@@ -487,11 +654,15 @@ namespace server {
 
         HelloPayload hello;
         memcpy(&hello, payload.data(), sizeof(hello));
-        if (!isCompatibleHello(hello)) { return CONN_ERR_PROTOCOL; }
+        if (!isCompatibleHello(hello)) {
+            if (hello.magic != SERVER_PROTOCOL_MAGIC) { return CONN_ERR_PROTOCOL; }
+            throw std::runtime_error(incompatibleServerMessage(&hello));
+        }
 
         // The worker's dead-link watchdog only arms once protocolReady is
         // also set: the server doesn't heartbeat during the handshake.
         serverHeartbeat = (hello.capabilities & SERVER_PROTOCOL_CAP_HEARTBEAT) != 0;
+        recoverableSourceErrors = (hello.capabilities & SERVER_PROTOCOL_CAP_RECOVERABLE_SOURCE_ERROR) != 0;
 
         if ((hello.capabilities & SERVER_PROTOCOL_CAP_AUTH) != 0) {
             if (!authKey) { return CONN_ERR_AUTH; }
@@ -547,8 +718,8 @@ namespace server {
     int Client::getUI(const std::atomic<bool>* cancellation) {
         if (cancellation && cancellation->load()) { return CONN_ERR_CANCELLED; }
         if (!isOpen()) { return -1; }
-        auto waiter = awaitCommandAck(COMMAND_GET_UI);
-        sendCommand(COMMAND_GET_UI, 0);
+        auto waiter = requestMenu();
+        if (!waiter) { return CONN_ERR_TIMEOUT; }
         if (!waiter->await(PROTOCOL_TIMEOUT_MS, cancellation)) {
             // Drop the abandoned waiter, otherwise a late ACK for this request
             // would be delivered to a later same-command waiter.
@@ -557,21 +728,28 @@ namespace server {
             if (!serverBusy) { flog::error("Timeout out after asking for UI"); };
             return serverBusy ? CONN_ERR_BUSY : CONN_ERR_TIMEOUT;
         }
-        const auto& payload = waiter->data();
-        std::lock_guard lck(dlMtx);
-        dl.load((void*)payload.data(), (int)payload.size());
-        return 0;
+        return applyMenu(waiter->data()) ? 0 : CONN_ERR_INVALID_MENU;
     }
 
-    void Client::sendPacketLocked(PacketType type, int len) {
+    bool Client::sendPacketLocked(PacketType type, int len) {
         s_pkt_hdr->type = type;
         s_pkt_hdr->size = sizeof(PacketHeader) + len;
-        sock->send(sbuffer.get(), s_pkt_hdr->size);
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        size_t sent = 0;
+        while (sent < s_pkt_hdr->size && sock->isOpen() && std::chrono::steady_clock::now() < deadline) {
+            const int count = sock->send(sbuffer.get() + sent, s_pkt_hdr->size - sent);
+            if (count > 0) { sent += count; }
+            else { std::this_thread::sleep_for(2ms); }
+        }
+        if (sent == s_pkt_hdr->size) { return true; }
+        // A partial write makes this TCP stream unusable for another command.
+        sock->close();
+        return false;
     }
 
-    void Client::sendCommandLocked(Command cmd, int len) {
+    bool Client::sendCommandLocked(Command cmd, int len) {
         s_cmd_hdr->cmd = cmd;
-        sendPacketLocked(PACKET_TYPE_COMMAND, sizeof(CommandHeader) + len);
+        return sendPacketLocked(PACKET_TYPE_COMMAND, sizeof(CommandHeader) + len);
     }
 
     void Client::sendCommandAckLocked(Command cmd, int len) {
@@ -579,9 +757,9 @@ namespace server {
         sendPacketLocked(PACKET_TYPE_COMMAND_ACK, sizeof(CommandHeader) + len);
     }
 
-    void Client::sendCommand(Command cmd, int len) {
+    bool Client::sendCommand(Command cmd, int len) {
         std::lock_guard lck(sendMtx);
-        sendCommandLocked(cmd, len);
+        return sendCommandLocked(cmd, len);
     }
 
     void Client::sendCommandAck(Command cmd, int len) {
@@ -615,11 +793,11 @@ namespace server {
         _this->output->swap(count);
     }
 
-    std::shared_ptr<Client> connect(std::string host, uint16_t port, dsp::stream<dsp::complex_t>* out, const std::string& password, int timeoutMS, const std::atomic<bool>* cancellation) {
-        return std::make_shared<Client>(net::connect(host, port, timeoutMS), out, password, cancellation);
+    std::shared_ptr<Client> connect(std::string host, uint16_t port, dsp::stream<dsp::complex_t>* out, const std::string& password, int timeoutMS, const std::atomic<bool>* cancellation, bool viaProxy) {
+        return std::make_shared<Client>(viaProxy ? net::proxy::connectSocket(host, port, timeoutMS) : net::connect(host, port, timeoutMS), out, password, cancellation);
     }
 
-    std::shared_ptr<Client> connect(std::string host, uint16_t port, dsp::stream<dsp::complex_t>* out, const AuthKey& authKey, int timeoutMS, const std::atomic<bool>* cancellation) {
-        return std::make_shared<Client>(net::connect(host, port, timeoutMS), out, authKey, cancellation);
+    std::shared_ptr<Client> connect(std::string host, uint16_t port, dsp::stream<dsp::complex_t>* out, const AuthKey& authKey, int timeoutMS, const std::atomic<bool>* cancellation, bool viaProxy) {
+        return std::make_shared<Client>(viaProxy ? net::proxy::connectSocket(host, port, timeoutMS) : net::connect(host, port, timeoutMS), out, authKey, cancellation);
     }
 }

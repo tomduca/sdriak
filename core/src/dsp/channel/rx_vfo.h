@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <mutex>
 #include <utility>
 #include "frequency_xlator.h"
@@ -27,12 +29,23 @@ namespace dsp::channel {
     public:
         RxVFOKernel() {}
 
-        RxVFOKernel(double inSamplerate, double outSamplerate, double bandwidth, double offset, int maxBlock = STREAM_BUFFER_SIZE) {
-            init(inSamplerate, outSamplerate, bandwidth, offset, maxBlock);
+        RxVFOKernel(double inSamplerate, double outSamplerate, double bandwidth, double offset, int maxBlock = STREAM_BUFFER_SIZE, int maxOutput = 0) {
+            init(inSamplerate, outSamplerate, bandwidth, offset, maxBlock, maxOutput);
         }
 
-        void init(double inSamplerate, double outSamplerate, double bandwidth, double offset, int maxBlock = STREAM_BUFFER_SIZE) {
+        // maxBlock bounds the input count. maxOutput, if positive, is the
+        // capacity of the caller's destination: process() then accepts at most
+        // maxInputChunk() samples, chosen so that the xlator's full-rate copy
+        // and the resampler's output both fit, and the post-filter is sized
+        // for that chunk. This matters when the output rate is above the input
+        // rate (a VFO interpolating, e.g. WFM on a 12 kS/s KiwiSDR): sized from
+        // maxBlock alone, the filter's delay line grows with the expansion
+        // (~167 MB at 125/6) and the output overruns the destination.
+        // maxOutput 0 keeps the old contract: count <= maxBlock, the caller's
+        // buffer sized from maxOutputBuffer().
+        void init(double inSamplerate, double outSamplerate, double bandwidth, double offset, int maxBlock = STREAM_BUFFER_SIZE, int maxOutput = 0) {
             _maxBlock = maxBlock;
+            _maxOutput = maxOutput;
             _inSamplerate = inSamplerate;
             _outSamplerate = outSamplerate;
             _bandwidth = bandwidth;
@@ -43,7 +56,9 @@ namespace dsp::channel {
             // The xlator and the resampler see a full block; the filter runs
             // *after* the resampler and only ever sees what it emits.
             resamp.init(_inSamplerate, _outSamplerate, _maxBlock);
-            // [RATE-SIZED] see doc/design/buffer-size-requirements.md 2.6
+            _inChunk = inputChunkFor(_inSamplerate, _outSamplerate);
+            _filterMax = filterMaxFor(_inSamplerate, _outSamplerate, _inChunk);
+            // [RATE-SIZED] see doc/design/buffer-size-requirements.md §6.1
             filter.init(generateTaps(), filterMaxBlock());
 
             _ratesValid = true;
@@ -60,11 +75,14 @@ namespace dsp::channel {
             // containing worker is stopped, and unlike a stream this delay
             // line has no external reader. While bypassed, resizing is deferred
             // until setBandwidth() enables the filter again.
-            // [RATE-SIZED] see doc/design/buffer-size-requirements.md 2.6
-            const int wantedFilterMax = maxOutputBlockForInSamplerate(inSamplerate);
+            // [RATE-SIZED] see doc/design/buffer-size-requirements.md §6.1
+            const int wantedChunk = inputChunkFor(inSamplerate, _outSamplerate);
+            const int wantedFilterMax = filterMaxFor(inSamplerate, _outSamplerate, wantedChunk);
             if (filterNeeded && wantedFilterMax != filter.maxBlock()) {
                 filter.setMaxBlock(wantedFilterMax);
             }
+            _inChunk = wantedChunk;
+            _filterMax = wantedFilterMax;
 
             _inSamplerate = inSamplerate;
             xlator.setOffset(-_offset, _inSamplerate);
@@ -81,8 +99,8 @@ namespace dsp::channel {
             }
 
             const bool newFilterNeeded = (bandwidth != outSamplerate);
-            const int wantedFilterMax = multirate::RationalResampler<complex_t>::maxOutputBlockForRates(
-                _inSamplerate, outSamplerate, _maxBlock);
+            const int wantedChunk = inputChunkFor(_inSamplerate, outSamplerate);
+            const int wantedFilterMax = filterMaxFor(_inSamplerate, outSamplerate, wantedChunk);
             tap<float> newTaps;
             if (newFilterNeeded) {
                 newTaps = generateTaps(bandwidth, outSamplerate);
@@ -92,6 +110,10 @@ namespace dsp::channel {
                 // _ratesValid remains false.
                 filter.setTaps(std::move(newTaps), wantedFilterMax);
             }
+            // A bypassed filter is resized from this when setBandwidth()
+            // enables it again.
+            _inChunk = wantedChunk;
+            _filterMax = wantedFilterMax;
 
             // The FIR consumes the resampler's output. Its retained samples
             // use the old output sample spacing and cannot be mixed with the
@@ -122,7 +144,7 @@ namespace dsp::channel {
                 // bypassed; otherwise the setters above kept it current.
                 // filterMtx keeps process() out while it reallocates, and a
                 // failed allocation leaves the filter on its old taps.
-                // [RATE-SIZED] see doc/design/buffer-size-requirements.md 2.6
+                // [RATE-SIZED] see doc/design/buffer-size-requirements.md §6.1
                 filter.setTaps(generateTaps(), filterMaxBlock());
             }
             // A bypassed filter does not consume samples, so any history it
@@ -175,10 +197,30 @@ namespace dsp::channel {
                     inSamplerate, _outSamplerate, _maxBlock));
         }
 
+        // Any thread. A muted VFO still runs the whole chain, so its output
+        // keeps its sample count and its filter history; it only writes
+        // zeros.
+        void setMuted(bool muted) { m_muted.store(muted, std::memory_order_release); }
+        bool muted() const { return m_muted.load(std::memory_order_acquire); }
+        // Any thread: zero the output for the next `inputSamples` input
+        // samples (counted from the next processed block). Hides the
+        // transient of an IQ-window commit. Replaces a running countdown.
+        void muteFor(int inputSamples) { m_muteSamples.store((std::max)(0, inputSamples), std::memory_order_release); }
+
+        // Most input samples process() accepts per call: maxBlock, or less
+        // when init() was given an output capacity that a full block would
+        // overrun. Callers with larger blocks split them.
+        int maxInputChunk() const {
+            assert(_init);
+            return _inChunk;
+        }
+
         // IN-PLACE: safe in practice (in == out). FrequencyXlator relies on
         // undocumented VOLK aliasing behavior; RationalResampler and FIR are
         // in-place safe and then run on out.
         inline int process(int count, const complex_t* in, complex_t* out) {
+            assert(count <= _inChunk);
+            const int inCount = count;
             xlator.process(count, in, out);
             count = resamp.process(count, out, out);
             // filterNeeded is written by setBandwidth() from the UI while this
@@ -188,10 +230,24 @@ namespace dsp::channel {
                 std::lock_guard<std::mutex> lck(filterMtx);
                 if (filterNeeded) { filter.process(count, out, out); }
             }
+            if (consumeMute(inCount) && count > 0) {
+                std::memset((void*)out, 0, (size_t)count * sizeof(complex_t));
+            }
             return count;
         }
 
     protected:
+        // True when this block's output must be zeroed. A muteFor() that
+        // lands while the countdown is updated wins over the update.
+        bool consumeMute(int inCount) {
+            int left = m_muteSamples.load(std::memory_order_acquire);
+            if (left > 0) {
+                m_muteSamples.compare_exchange_strong(left, (std::max)(0, left - inCount), std::memory_order_acq_rel);
+                return true;
+            }
+            return m_muted.load(std::memory_order_acquire);
+        }
+
         tap<float> generateTaps() const {
             return generateTaps(_bandwidth, _outSamplerate);
         }
@@ -202,12 +258,38 @@ namespace dsp::channel {
         }
 
         // Largest block the filter can be handed: the bound computed from the
-        // ratio the resampler actually selected. Using the requested rates is
-        // unsafe because the capped rational approximation can round upward or
-        // select passthrough for a near-unity ratio.
-        // [RATE-SIZED] see doc/design/buffer-size-requirements.md 2.6
+        // ratio the resampler actually selected, for the largest chunk
+        // process() accepts. Using the requested rates is unsafe because the
+        // capped rational approximation can round upward or select
+        // passthrough for a near-unity ratio.
+        // [RATE-SIZED] see doc/design/buffer-size-requirements.md §6.1
         int filterMaxBlock() const {
-            return maxOutputBlock();
+            return _filterMax;
+        }
+
+        // Largest input count whose xlator copy and resampler output both fit
+        // maxOutput, by bisection over the same rate plan the resampler
+        // applies (its buffer bound grows monotonically with the input).
+        int inputChunkFor(double inSamplerate, double outSamplerate) const {
+            if (_maxOutput <= 0) { return _maxBlock; }
+            using Resampler = multirate::RationalResampler<complex_t>;
+            const auto fits = [&](int n) {
+                return n <= _maxOutput && Resampler::maxOutputBufferForRates(inSamplerate, outSamplerate, n) <= _maxOutput;
+            };
+            if (fits(_maxBlock)) { return _maxBlock; }
+            if (!fits(1)) { return 1; }
+            int lo = 1;
+            int hi = _maxBlock;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo + 1) / 2;
+                if (fits(mid)) { lo = mid; }
+                else { hi = mid - 1; }
+            }
+            return lo;
+        }
+
+        static int filterMaxFor(double inSamplerate, double outSamplerate, int inChunk) {
+            return multirate::RationalResampler<complex_t>::maxOutputBlockForRates(inSamplerate, outSamplerate, inChunk);
         }
 
         bool _init = false;
@@ -216,6 +298,11 @@ namespace dsp::channel {
         // setter must retry even when it requests those same values.
         bool _ratesValid = false;
         int _maxBlock = STREAM_BUFFER_SIZE;
+        // Destination capacity given to init(), 0 for none.
+        int _maxOutput = 0;
+        // Derived from the rates in each setter; see maxInputChunk().
+        int _inChunk = STREAM_BUFFER_SIZE;
+        int _filterMax = STREAM_BUFFER_SIZE;
 
         FrequencyXlator xlator;
         multirate::RationalResampler<complex_t> resamp;
@@ -228,6 +315,9 @@ namespace dsp::channel {
         double _outSamplerate = 0.0;
         double _bandwidth = 0.0;
         double _offset = 0.0;
+
+        std::atomic<bool> m_muted{false};
+        std::atomic<int> m_muteSamples{0};
 
         std::mutex filterMtx;
     };
@@ -252,7 +342,9 @@ namespace dsp::channel {
         }
 
         void init(stream<complex_t>* in, double inSamplerate, double outSamplerate, double bandwidth, double offset, int maxBlock = STREAM_BUFFER_SIZE) {
-            kernel.init(inSamplerate, outSamplerate, bandwidth, offset, maxBlock);
+            // The kernel writes into out.writeBuf; bound it by that capacity
+            // so an interpolating VFO splits its input instead of overrunning.
+            kernel.init(inSamplerate, outSamplerate, bandwidth, offset, maxBlock, out.capacity());
             base_type::init(in);
         }
 
@@ -281,6 +373,10 @@ namespace dsp::channel {
             kernel.setBandwidth(bandwidth);
         }
 
+        // Lock-free, any thread; see RxVFOKernel.
+        void setMuted(bool muted) { kernel.setMuted(muted); }
+        void muteFor(int inputSamples) { kernel.muteFor(inputSamples); }
+
         // IN-PLACE: safe (in == out). Delegates to RxVFOKernel above.
         inline int process(int count, const complex_t* in, complex_t* out) {
             return kernel.process(count, in, out);
@@ -290,14 +386,37 @@ namespace dsp::channel {
             int count = base_type::_in->read();
             if (count < 0) { return -1; }
 
-            int outCount = kernel.process(count, base_type::_in->readBuf, out.writeBuf);
+            const complex_t* in = base_type::_in->readBuf;
+            const int chunk = kernel.maxInputChunk();
+            if (count <= chunk) {
+                int outCount = kernel.process(count, in, out.writeBuf);
 
-            // Swap if some data was generated
-            base_type::_in->flush();
-            if (outCount) {
-                if (!out.swap(outCount)) { return -1; }
+                // Swap if some data was generated
+                base_type::_in->flush();
+                if (outCount) {
+                    if (!out.swap(outCount)) { return -1; }
+                }
+                return outCount;
             }
-            return outCount;
+
+            // Only when the VFO interpolates enough that a full input block
+            // would overrun the output stream: publish one packet per chunk.
+            // The input is released after the last chunk, since all of them
+            // read from it.
+            int total = 0;
+            for (int offset = 0; offset < count; offset += chunk) {
+                const int n = (std::min)(chunk, count - offset);
+                const int outCount = kernel.process(n, in + offset, out.writeBuf);
+                if (outCount) {
+                    if (!out.swap(outCount)) {
+                        base_type::_in->flush();
+                        return -1;
+                    }
+                    total += outCount;
+                }
+            }
+            base_type::_in->flush();
+            return total;
         }
 
         RxVFOKernel kernel;

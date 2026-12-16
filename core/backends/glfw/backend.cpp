@@ -8,6 +8,8 @@
 #include <utils/opengl_include_code.h>
 #include <version.h>
 #include <core.h>
+#include <gui/gui.h>
+#include <gui/ui_dispatcher.h>
 // Desktop integration that applies to every Unix-like platform driving GLFW's
 // X11/Wayland backends, as opposed to macOS (bundle ICNS) and Windows (ICO
 // resource), which identify the application through packaging metadata instead.
@@ -178,10 +180,7 @@ namespace backend {
         // Setup Dear ImGui context
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
-        ImGuiIO& io = ImGui::GetIO();
-        (void)io;
-        io.ConfigWindowsMoveFromTitleBarOnly = true;
-        io.IniFilename = NULL;
+        common::configureImGuiIO();
 
         // Setup Platform/Renderer bindings
         ImGui_ImplGlfw_InitForOpenGL(window, true);
@@ -251,6 +250,7 @@ namespace backend {
             glfwPollEvents();
 
             common::applyPendingScaleChanges(scaleState, scaleState.detectedContentScale, false);
+            gui::uiDispatcher().drain();
 
             beginFrame();
             
@@ -273,7 +273,7 @@ namespace backend {
 
             glfwGetWindowSize(window, &_winWidth, &_winHeight);
 
-            if (ImGui::IsKeyPressed(GLFW_KEY_F11)) {
+            if (ImGui::IsKeyPressed(ImGuiKey_F11)) {
                 fullScreen = !fullScreen;
                 if (fullScreen) {
                     flog::info("Fullscreen: ON");
@@ -305,6 +305,8 @@ namespace backend {
             }
 
             render();
+            // A minimized window draws no frame.
+            gui::mainWindow.serviceSourcesWithoutFrame();
         }
 
         return 0;

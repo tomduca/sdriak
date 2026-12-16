@@ -35,9 +35,13 @@
  */
 #pragma once
 
+#include <cmath>
+
 #include "skim_common.h"
 #include "cw_clock.h"
 #include "cw_debug.h"
+#include "cw_gain_tracker.h"
+#include "cw_spread_estimator.h"
 #include "cw_preroll.h"
 #include "decode_cw_config.h"
 
@@ -110,7 +114,9 @@ public:
     double band_floor() const { return m_band_floor; }
 
     bool   candidate() const { return m_candidate; }    // a carrier is detected here
-    double carrier_hz() const { return m_carrier_hz; }  // the AFC, channel-relative
+    double carrier_hz() const { return m_fixed ? m_fixed_hz : m_carrier_hz; }  // the AFC, channel-relative
+    // The oracle's carrier in place of the AFC (measurement only).
+    void   fix_carrier(double hz) { m_fixed = true; m_fixed_hz = hz; }
 
     // After each raw frame (the ring holds `head` frames): true when a hop is
     // due — every kHopFrames, once a full FFT's worth is in.
@@ -179,7 +185,7 @@ public:
             m_local_floor = sv[ns / 2];
         }
         double floor = m_local_floor;
-        if (m_band_floor > 0 && !isnan(m_band_floor)) {
+        if (m_band_floor > 0 && !std::isnan(m_band_floor)) {
             floor = std::max(floor, m_band_floor * kHannPowerSum * 2.0 / 0.851);
         }
         if (floor <= 0)
@@ -285,6 +291,8 @@ private:
     bool     m_candidate = false;         // a carrier is detected here
     unsigned m_last_detection = 0;        // ring frame of the last detection
     double   m_carrier_hz = 0;            // the carrier (AFC), channel-relative
+    bool     m_fixed = false;             // fix_carrier(): the oracle's
+    double   m_fixed_hz = 0;
 };
 
 // --- the matched filter -----------------------------------------------------------
@@ -298,11 +306,17 @@ class CwMatchedFilter {
     static constexpr auto kMaxSumLength = 10;     // full matched gain down to ~15 WPM
 
 public:
-    void init() {
+    // lowpass_hz, sum_dits, max_sum: the low-pass ahead of the sum, the sum's
+    // length in (unbiased) dits and its cap in frames; 0 keeps kLowPassHz,
+    // ½ dit and kMaxSumLength.
+    void init(double lowpass_hz = 0.0, double sum_dits = 0.0, unsigned max_sum = 0) {
         m_sum_ring.assign(static_cast<size_t>(2 * kSumCapacity), 0.0f);
         m_sum_cap = kSumCapacity;
         m_sum_len = kDefaultSumLength;
         m_phasor_re = 1.0;
+        m_lowpass_hz = lowpass_hz > 0 ? lowpass_hz : kLowPassHz;
+        m_sum_dits = sum_dits > 0 ? sum_dits : 0.5;
+        m_max_sum = max_sum > 0 ? max_sum : static_cast<unsigned>(kMaxSumLength);
     }
 
     // A fresh start (the backfill).
@@ -333,17 +347,17 @@ public:
             m_phasor_im *= g;
         }
         double x[2] = { i * nr - q * ni, i * ni + q * nr };
-        static double b0, b1, b2, a1, a2, for_rate;
-        if (for_rate != rate) {
-            const double k = tan(SKIM_PI * kLowPassHz / rate), q2 = sqrt(2.0);
+        if (m_for_rate != rate) {
+            const double k = tan(SKIM_PI * m_lowpass_hz / rate), q2 = sqrt(2.0);
             const double nrm = 1.0 / (1.0 + q2 * k + k * k);
-            b0 = k * k * nrm;
-            b1 = 2.0 * b0;
-            b2 = b0;
-            a1 = 2.0 * (k * k - 1.0) * nrm;
-            a2 = (1.0 - q2 * k + k * k) * nrm;
-            for_rate = rate;
+            m_b0 = k * k * nrm;
+            m_b1 = 2.0 * m_b0;
+            m_b2 = m_b0;
+            m_a1 = 2.0 * (k * k - 1.0) * nrm;
+            m_a2 = (1.0 - q2 * k + k * k) * nrm;
+            m_for_rate = rate;
         }
+        const double b0 = m_b0, b1 = m_b1, b2 = m_b2, a1 = m_a1, a2 = m_a2;
         for (int r = 0; r < 2; r++) {
             const double y = b0 * x[r] + b1 * m_lowpass.x[r][0] + b2 * m_lowpass.x[r][1] -
                              a1 * m_lowpass.y[r][0] - a2 * m_lowpass.y[r][1];
@@ -362,8 +376,8 @@ public:
         if (clk.dit() > 0) {
             const double u = clk.element_space() > 0.25 * clk.dit() && clk.element_space() < 1.25 * clk.dit()
                                  ? 0.5 * (clk.dit() + clk.element_space()) : clk.dit();
-            m_sum_len = static_cast<unsigned>(std::clamp(lround(0.5 * u), 2L,
-                                      std::min<long>(kMaxSumLength, static_cast<long>(m_sum_cap) - 1)));
+            m_sum_len = static_cast<unsigned>(std::clamp(lround(m_sum_dits * u), 2L,
+                                      std::min<long>(m_max_sum, static_cast<long>(m_sum_cap) - 1)));
         }
         // the running sum: one frame in, the one ma_len back out; summed afresh
         // when the length changes and every 1024 frames (float drift)
@@ -387,8 +401,14 @@ public:
             m_sum_used = m_sum_len;
         }
         const double sr = m_sum_re / m_sum_len, si = m_sum_im / m_sum_len;
+        m_out_re = sr;
+        m_out_im = si;
         return sr * sr + si * si;
     }
+
+    // The last coherent sum u, whose power() returned |u|².
+    double out_re() const { return m_out_re; }
+    double out_im() const { return m_out_im; }
 
 private:
     double   m_phasor_re = 0, m_phasor_im = 0;  // derotator phasor
@@ -399,6 +419,11 @@ private:
     } m_lowpass = {};                     // kLowPassHz biquad history
     std::vector<float> m_sum_ring;        // the coherent sum's ring, 2 floats a frame
     double   m_sum_re = 0, m_sum_im = 0;  // its running sum over m_sum_len
+    double   m_out_re = 0, m_out_im = 0;  // the last sum, over its length
+    double   m_lowpass_hz = kLowPassHz;   // the low-pass ahead of the sum
+    double   m_sum_dits = 0.5;            // the sum's length, dits
+    unsigned m_max_sum = kMaxSumLength;   // … at most, frames
+    double   m_b0 = 0, m_b1 = 0, m_b2 = 0, m_a1 = 0, m_a2 = 0, m_for_rate = 0;  // the low-pass
     unsigned m_sum_used = 0;              // the length that sum is over
     unsigned m_sum_len = 0;               // L, frames
     unsigned m_sum_cap = 0;               // the ring's frames
@@ -448,6 +473,7 @@ public:
     }
 
     double   noise() const { return m_noise_power; }            // σ0²; 0 = not measured
+    double   mark_power() const { return m_mark_power; }        // σ1²
     unsigned absent_run() const { return m_absent_run; } // samples with presence
                                                        // < 0 in a row
 
@@ -540,7 +566,7 @@ private:
                 break;
             mu = (sum / cnt) / 0.843;
         }
-        if (band_floor > 0 && !isnan(band_floor)) {
+        if (band_floor > 0 && !std::isnan(band_floor)) {
             // the channel's noise through the MA: ENBW rate/L of the channel's
             // 0.851 × spacing (snr_meter.h), spacing = rate/2
             const double expect = band_floor * 2.0 / (0.851 * L);
@@ -605,7 +631,15 @@ public:
         m_detector.init(cfg);
         m_ring.init(ring_size);
         m_power.init(rate);
-        m_matched.init();
+        m_matched.init(cfg.lowpass_hz, cfg.sum_dits, cfg.max_sum);
+        m_track = cfg.track_hz > 0;
+        m_measure = m_track && cfg.track_measure;
+        if (m_measure) { m_spread.init(rate); }
+        if (m_track) {
+            m_tracker.init(rate, cfg.track_hz, cfg.track_narrow_hz, cfg.track_eps, cfg.track_kappa, cfg.track_adapt,
+                           cfg.track_ratio);
+            m_weak = true;                        // one view
+        }
     }
 
     bool   on() const { return m_on; }            // SKIM_V3_FRONT != v2
@@ -613,6 +647,23 @@ public:
                                                   // lattice reads the calibrated
                                                   // matched LLR; above it v2's
                                                   // own view, verbatim
+    bool   tracking() const { return m_track; }               // SKIM_V3_TRACK
+    bool   measuring() const { return m_measure; }            // SKIM_V3_SPREAD
+    float  sum_re() const { return static_cast<float>(m_matched.out_re()); }  // the last frame's u
+    float  sum_im() const { return static_cast<float>(m_matched.out_im()); }
+    // K3: u at lattice time t, and a committed mark (start, end] of it.
+    void   spread_push(uint64_t t, float re, float im, bool valid) { m_spread.push(t, re, im, valid); }
+    void   spread_mark(uint64_t start, uint64_t end) {
+        m_spread.mark(start, end, m_matched.length(), m_power.noise());
+        if (m_spread.spread() > 0) {
+            // "when in doubt, assume faster": the committed marks favour the
+            // moments the gain is up, and a beat is no Gaussian spectrum
+            m_tracker.set_spread(std::max(kSpreadFloorHz, kSpreadMargin * m_spread.spread()));
+            m_tracker.set_rotation(m_spread.residual_hz());
+        }
+    }
+    double measured_spread() const { return m_spread.spread(); }
+    float  tracker_llr() const { return m_tracker_llr; }      // its llr, last frame
     bool   candidate() const { return m_detector.candidate(); }
     double carrier_hz() const { return m_detector.carrier_hz(); }
     double noise() const { return m_power.noise(); }
@@ -620,6 +671,7 @@ public:
     double matched_hi() const { return m_levels.hi(); }  // matched-amplitude trackers
     double matched_lo() const { return m_levels.lo(); }
     void   set_floor(double noise_pw) { m_detector.set_floor(noise_pw); }
+    void   fix_carrier(double hz) { m_detector.fix_carrier(hz); }   // the oracle's
 
     // One raw frame into the I/Q ring; true: a detector hop is due.
     bool push_iq(float i, float q) {
@@ -632,6 +684,10 @@ public:
     float sample(float i, float q, const CwClock &clk) {
         const double r2 = m_matched.power(i, q, m_detector.carrier_hz(), m_rate, clk);
         m_power.update(r2, m_rate, m_matched.length(), m_keep_presence || (m_on && m_weak), m_detector.band_floor());
+        if (m_track) {
+            m_tracker_llr = static_cast<float>(m_tracker.step(m_matched.out_re(), m_matched.out_im(), m_matched.length(),
+                                                              m_power.noise(), m_power.mark_power(), snr500()));
+        }
         return static_cast<float>(sqrt(r2));
     }
 
@@ -648,6 +704,7 @@ public:
         m_keep_presence = true;
         m_power.reset();
         m_levels.reset();
+        m_tracker.reset();
         unsigned have = std::min(m_ring.head(), m_ring.size());
         have = std::min(have, std::min(pre_head + 1, pre_size));
         for (unsigned k = have; k > 1; k--) {                 // frames H−have … H−2
@@ -655,6 +712,8 @@ public:
             const float r = sample(m_ring.i(f), m_ring.q(f), clk);
             track(r);
             pre.set_matched(pre_head - (k - 1), r);
+            if (m_track) { pre.set_llr(pre_head - (k - 1), m_tracker_llr); }
+            if (m_measure) { pre.set_sum(pre_head - (k - 1), sum_re(), sum_im()); }
         }
         m_keep_presence = false;
     }
@@ -670,7 +729,7 @@ public:
     void hop(uint64_t t, const CwClock &clk, CwPreroll &pre, const CwTrace &tr) {
         if (m_detector.hop(m_ring, m_rate, t, tr) == CwCarrierDetector::Event::Born) {
             backfill(clk, pre);
-            if (m_power.noise() > 0) {
+            if (m_power.noise() > 0 && !m_track) {
                 m_weak = snr500() < m_weak_db + 1.5;
                 CW_DBG(tr, "[%s view at birth: %.1f dB]\n", m_weak ? "weak" : "strong", snr500());
             }
@@ -681,7 +740,7 @@ public:
     // read two likelihood scales in one word): weak under SKIM_V3_WEAK_DB,
     // strong again 3 dB above it.
     void update_view(uint64_t t, const CwTrace &tr) {
-        if ((m_ring.head() & 15) == 0 && m_power.noise() > 0) {
+        if ((m_ring.head() & 15) == 0 && m_power.noise() > 0 && !m_track) {
             const double snr = snr500(), bar = m_weak_db;
             if (!m_weak && snr < bar) {
                 m_weak = true;
@@ -701,6 +760,12 @@ private:
     bool   m_weak = false;
     bool   m_keep_presence = false;       // keep the presence statistic (the
                                           // backfill)
+    bool   m_track = false;               // SKIM_V3_TRACK
+    float  m_tracker_llr = 0.0f;
+    static constexpr auto kSpreadMargin = 1.3;   // the measured spread, inflated by this
+    static constexpr auto kSpreadFloorHz = 0.3;  // … and at least this
+    bool   m_measure = false;             // SKIM_V3_SPREAD
+    CwSpreadEstimator m_spread;
     double m_rate = 0;
     double m_weak_db = 0;                 // SKIM_V3_WEAK_DB
 
@@ -709,4 +774,5 @@ private:
     CwMatchedFilter   m_matched;
     CwPowerStats      m_power;
     CwMatchedLevels   m_levels;
+    CwGainTracker     m_tracker;
 };

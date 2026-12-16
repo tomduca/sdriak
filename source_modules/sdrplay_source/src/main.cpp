@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <string>
 #include <imgui.h>
 #include <utils/flog.h>
 #include <module.h>
@@ -118,7 +121,7 @@ public:
         std::string confSelectDev = config.read().value("device", std::string());
         selectByName(confSelectDev);
 
-        sigpath::sourceManager.registerSource("SDRplay", &handler);
+        sigpath::sourceManager.registerSource("SDRplay", &handler, serverTick);
 
         initOk = true;
     }
@@ -419,20 +422,6 @@ public:
     }
 
 private:
-    std::string getBandwdithScaled(double bw) {
-        char buf[1024];
-        if (bw >= 1000000.0) {
-            sprintf(buf, "%.1lfMHz", bw / 1000000.0);
-        }
-        else if (bw >= 1000.0) {
-            sprintf(buf, "%.1lfKHz", bw / 1000.0);
-        }
-        else {
-            sprintf(buf, "%.1lfHz", bw);
-        }
-        return std::string(buf);
-    }
-
     static void menuSelected(void* ctx) {
         SDRPlaySourceModule* _this = (SDRPlaySourceModule*)ctx;
         core::setInputSampleRate(_this->sampleRate);
@@ -472,6 +461,12 @@ private:
             return;
         }
 
+        // Events can arrive from inside sdrplay_api_Init().
+        _this->reportedIfGr.store(-1);
+        _this->reportedLnaGr.store(-1);
+        _this->reportedGain.store(0.0f);
+        _this->overloaded.store(false);
+        _this->overloadAckPending.store(false);
         err = sdrplay_api_Init(_this->openDev.dev, &_this->cbFuncs, _this);
         if (err != sdrplay_api_Success) {
             const char* errStr = sdrplay_api_GetErrorString(err);
@@ -479,6 +474,9 @@ private:
             _this->selectedName = "";
             return;
         }
+        _this->apiActive.store(true);
+        // An overload reported while sdrplay_api_Init() ran is acknowledged here.
+        if (_this->overloadAckPending.exchange(false)) { _this->acknowledgeOverload(_this->pendingAckTuner.load()); }
 
         _this->channelParams = _this->openDevParams->rxChannelA;
 
@@ -576,7 +574,9 @@ private:
         _this->running = false;
         _this->stream.stopWriter();
 
-        // Release device after stopping
+        // Release device after stopping. No overload acknowledgement after this:
+        // the API rejects updates once sdrplay_api_Uninit() has been called.
+        _this->apiActive.store(false);
         sdrplay_api_Uninit(_this->openDev.dev);
         sdrplay_api_ReleaseDevice(&_this->openDev);
 
@@ -785,6 +785,20 @@ private:
                 _this->_agcDecayDelay = _this->agcDecayDelay;
                 _this->_agcDecayThreshold = _this->agcDecayThreshold;
                 _this->_agcSetPoint = _this->agcSetPoint;
+            }
+
+            // What the API reports in force: with IF AGC on, it moves the IF gain
+            // reduction itself and the slider above keeps the manual value.
+            if (_this->running) {
+                if (const int ifGr = _this->reportedIfGr.load(); ifGr >= 0) {
+                    char text[96];
+                    std::snprintf(text, sizeof(text), "In force: IF gain reduction %d dB, LNA %d dB, gain %.1f dB",
+                        ifGr, _this->reportedLnaGr.load(), _this->reportedGain.load());
+                    SmGui::Text(text);
+                }
+                if (_this->overloaded.load()) {
+                    SmGui::Text("Power overload: reduce the LNA or IF gain");
+                }
             }
 
             switch (_this->openDev.hwVer) {
@@ -1037,9 +1051,61 @@ private:
         }
     }
 
+    // Remote clients redraw the menu on invalidation only. The overload message
+    // turns on and off, so its changes are sent. The "In force" gain is not:
+    // IF AGC moves it continuously, and SourceManager::ServerUpdate asks for
+    // discrete changes only, so it refreshes with the next menu redraw.
+    static SourceManager::ServerUpdate serverTick(void* ctx) {
+        auto& source = *static_cast<SDRPlaySourceModule*>(ctx);
+        SourceManager::ServerUpdate update;
+        const bool overload = source.running && source.overloaded.load();
+        if (overload != source.serverOverloadShown) {
+            source.serverOverloadShown = overload;
+            update.menuChanged = true;
+        }
+        return update;
+    }
+
+    // Acknowledges an overload of the tuner the event named, as the specification's
+    // example does. openDev.tuner is not used: sdrplay_api_SwapRspDuoActiveTuner()
+    // rewrites it on the UI thread while events keep arriving.
+    void acknowledgeOverload(sdrplay_api_TunerSelectT tuner) {
+        sdrplay_api_Update(openDev.dev, tuner, sdrplay_api_Update_Ctrl_OverloadMsgAck, sdrplay_api_Update_Ext1_None);
+    }
+
     static void eventCB(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT tuner,
                         sdrplay_api_EventParamsT* params, void* cbContext) {
         SDRPlaySourceModule* _this = (SDRPlaySourceModule*)cbContext;
+        switch (eventId) {
+        case sdrplay_api_GainChange:
+            // Sent for every gain change, including each step of the IF AGC.
+            _this->reportedIfGr.store(static_cast<int>(params->gainParams.gRdB));
+            _this->reportedLnaGr.store(static_cast<int>(params->gainParams.lnaGRdB));
+            _this->reportedGain.store(static_cast<float>(params->gainParams.currGain));
+            break;
+        case sdrplay_api_PowerOverloadChange:
+            _this->overloaded.store(params->powerOverloadParams.powerOverloadChangeType == sdrplay_api_Overload_Detected);
+            // The API specification (v3.15, sdrplay_api_Update) asks for
+            // sdrplay_api_Update_Ctrl_OverloadMsgAck whenever a power overload event
+            // occurs. Its example acknowledges from this callback without a lock while
+            // main() calls sdrplay_api_Update() concurrently, as SoapySDRPlay3,
+            // gr-sdrplay3 and SDRangel do; never take a lock here that the menu holds
+            // around sdrplay_api_Update(). Before sdrplay_api_Init() returns the
+            // acknowledgement is left to start(): marking it pending first and
+            // claiming it with exchange() sends it exactly once.
+            _this->pendingAckTuner.store(tuner);
+            _this->overloadAckPending.store(true);
+            if (_this->apiActive.load() && _this->overloadAckPending.exchange(false)) { _this->acknowledgeOverload(tuner); }
+            break;
+        case sdrplay_api_DeviceRemoved:
+            flog::warn("SDRPlaySourceModule '{0}': the RSP was removed", _this->name);
+            break;
+        case sdrplay_api_DeviceFailure:
+            flog::error("SDRPlaySourceModule '{0}': the RSP reported a device failure", _this->name);
+            break;
+        default:
+            break;
+        }
     }
 
     std::string name;
@@ -1070,6 +1136,16 @@ private:
 
     bool agc = false;
     bool agcParamEdit = false;
+    // Written by the API's event thread, read by the menu.
+    std::atomic<int> reportedIfGr{-1};
+    std::atomic<int> reportedLnaGr{-1};
+    std::atomic<float> reportedGain{0.0f};
+    std::atomic<bool> overloaded{false};
+    bool serverOverloadShown = false;   // serverTick() only
+    // Between a successful sdrplay_api_Init() and sdrplay_api_Uninit().
+    std::atomic<bool> apiActive{false};
+    std::atomic<bool> overloadAckPending{false};
+    std::atomic<sdrplay_api_TunerSelectT> pendingAckTuner{sdrplay_api_Tuner_A};
     int agcAttack = 500;
     int agcDecay = 500;
     int agcDecayDelay = 200;

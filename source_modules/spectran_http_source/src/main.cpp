@@ -1,16 +1,17 @@
 #include "spectran_http_client.h"
-#include <utils/flog.h>
-#include <module.h>
-#include <gui/gui.h>
-#include <signal_path/signal_path.h>
-#include <core.h>
-#include <gui/style.h>
-#include <config.h>
-#include <gui/smgui.h>
-#include <gui/widgets/stepped_slider.h>
-#include <utils/optionlist.h>
 
-#define CONCAT(a, b) ((std::string(a) + b).c_str())
+#include <config.h>
+#include <core.h>
+#include <gui/gui.h>
+#include <gui/smgui.h>
+#include <module.h>
+#include <signal_path/signal_path.h>
+#include <signal_path/playback_request.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 
 SDRPP_MOD_INFO{
     /* Name:            */ "spectran_http_source",
@@ -24,193 +25,234 @@ ConfigManager config;
 
 class SpectranHTTPSourceModule : public ModuleManager::Instance {
 public:
-    SpectranHTTPSourceModule(std::string name) {
-        this->name = name;
-
-        strcpy(hostname, "localhost");
-        sampleRate = 5750000.0;
-
+    explicit SpectranHTTPSourceModule(const std::string& name)
+        : hostLabel("##spectran_http_host_" + name), portLabel("##spectran_http_port_" + name) {
+        {
+            auto saved = config.read();
+            std::string host;
+            if (saved.tryGet("hostname", host)) { std::snprintf(hostname, sizeof hostname, "%s", host.c_str()); }
+            saved.tryGet("port", port);
+        }
         handler.ctx = this;
-        handler.selectHandler = menuSelected;
-        handler.deselectHandler = menuDeselected;
+        handler.selectHandler = selected;
+        handler.deselectHandler = deselected;
         handler.menuHandler = menuHandler;
         handler.startHandler = start;
         handler.stopHandler = stop;
         handler.tuneHandler = tune;
-        handler.stream = &stream;
+        handler.uiTickHandler = uiTick;
+        handler.stream = stream.get();
 
-        sigpath::sourceManager.registerSource("Spectran HTTP", &handler);
+        handler.info.sourceInterface = SourceManager::SourceInterface::NetworkClient;
+        sigpath::sourceManager.registerSource("Spectran HTTP", &handler, serverTick);
     }
 
     ~SpectranHTTPSourceModule() {
-        stop(this);
+        retireSession();
         sigpath::sourceManager.unregisterSource("Spectran HTTP");
     }
 
     void postInit() {}
-
-    void enable() {
-        enabled = true;
-    }
-
-    void disable() {
-        enabled = false;
-    }
-
-    bool isEnabled() {
-        return enabled;
-    }
-
-    // TODO: Implement select functions
+    void enable() { enabled = true; }
+    void disable() { enabled = false; }
+    bool isEnabled() { return enabled; }
 
 private:
-    static void menuSelected(void* ctx) {
-        SpectranHTTPSourceModule* _this = (SpectranHTTPSourceModule*)ctx;
-        core::setInputSampleRate(_this->sampleRate);
-        flog::info("SpectranHTTPSourceModule '{0}': Menu Select!", _this->name);
+    static bool headless() { return core::args["server"].b(); }
+
+    static void selected(void* ctx) {
+        auto& source = *static_cast<SpectranHTTPSourceModule*>(ctx);
+        core::setInputSampleRate(source.appliedSampleRate);
+        // Play opens the connection.
+        if (!headless()) { gui::mainWindow.playButtonLocked = false; }
     }
 
-    static void menuDeselected(void* ctx) {
-        SpectranHTTPSourceModule* _this = (SpectranHTTPSourceModule*)ctx;
-        gui::mainWindow.playButtonLocked = false;
-        flog::info("SpectranHTTPSourceModule '{0}': Menu Deselect!", _this->name);
+    static void deselected(void* ctx) {
+        auto& source = *static_cast<SpectranHTTPSourceModule*>(ctx);
+        source.retireSession();
+        source.startupFrequency.reset();
+        if (!headless()) { gui::mainWindow.playButtonLocked = false; }
     }
 
     static void start(void* ctx) {
-        SpectranHTTPSourceModule* _this = (SpectranHTTPSourceModule*)ctx;
-        bool connected = (_this->client && _this->client->isOpen());
-        if (_this->running && connected) { return; }
-
-        // TODO: Start
-        _this->client->streaming(true);
-
-        // TODO: Set options
-
-        _this->running = true;
-        flog::info("SpectranHTTPSourceModule '{0}': Start!", _this->name);
+        auto& source = *static_cast<SpectranHTTPSourceModule*>(ctx);
+        if (!source.playback.request()) { return; }
+        source.connect();
     }
 
     static void stop(void* ctx) {
-        SpectranHTTPSourceModule* _this = (SpectranHTTPSourceModule*)ctx;
-        if (!_this->running) { return; }
-        _this->running = false;
-        
-        // TODO: Implement stop
-        _this->client->streaming(false);
-
-        flog::info("SpectranHTTPSourceModule '{0}': Stop!", _this->name);
+        auto& source = *static_cast<SpectranHTTPSourceModule*>(ctx);
+        // An open connection is a full-rate IQ stream, so Stop closes it.
+        static_cast<SpectranHTTPSourceModule*>(ctx)->retireSession();
     }
 
-    static void tune(double freq, void* ctx) {
-        SpectranHTTPSourceModule* _this = (SpectranHTTPSourceModule*)ctx;
-        bool connected = (_this->client && _this->client->isOpen());
-        if (connected) {
-            int64_t newfreq = round(freq);
-            if (newfreq != _this->lastReportedFreq && _this->gotReport) {
-                flog::debug("Sending tuning command");
-                _this->lastReportedFreq = newfreq;
-                _this->client->setCenterFrequency(newfreq);
+    static void tune(double frequency, void* ctx) {
+        auto& source = *static_cast<SpectranHTTPSourceModule*>(ctx);
+        if (!std::isfinite(frequency) || frequency < 0 || frequency > 1'000'000'000'000) { return; }
+        const auto center = uint64_t(std::round(frequency));
+        if (!headless() && !source.report) { return; }
+        source.tuneError.clear();
+        if (!source.client || !source.client->receivedIq(source.run)) { source.startupFrequency = center; }
+        if (source.client) { source.client->setCenterFrequency(center); }
+    }
+
+    static void uiTick(void* ctx) {
+        static_cast<SpectranHTTPSourceModule*>(ctx)->serviceSession();
+    }
+
+    static SourceManager::ServerUpdate serverTick(void* ctx) {
+        auto& source = *static_cast<SpectranHTTPSourceModule*>(ctx);
+        const bool hadSession = bool(source.session);
+        const bool wasConnected = source.client != nullptr;
+        const auto stage = source.playback.stage();
+        if (!source.serviceSession()) { return {source.connectionError}; }
+        return {{}, hadSession != bool(source.session) || wasConnected != (source.client != nullptr) ||
+                    stage != source.playback.stage()};
+    }
+
+    // Called by Play, which keeps its request while the connection opens.
+    void connect() {
+        retireConnection();
+        connectionError.clear();
+        playback.clearFailure();
+        try {
+            if (port <= 0 || port > 65535) { throw std::runtime_error("Port must be between 1 and 65535"); }
+            session = SpectranHTTPClient::openSession(hostname, static_cast<uint16_t>(port), stream);
+        }
+        catch (const std::exception& e) {
+            connectionError = e.what();
+        }
+    }
+
+    void retireConnection() {
+        run = 0;
+        report.reset();
+        tuneError.clear();
+        // The desktop ignores tuning while stopped, so a target left from a
+        // failed or stopped start would retune the next Play away from the
+        // displayed frequency. Headless, it is the client's last request.
+        if (!headless()) { startupFrequency.reset(); }
+        if (client) { client->stop(); }
+        client = nullptr;
+        session.reset();
+    }
+
+    void retireSession() {
+        playback.stop();
+        retireConnection();
+    }
+
+    bool failSession(std::string reason) {
+        const bool active = playback.stop();
+        retireSession();
+        connectionError = std::move(reason);
+        flog::warn("Spectran HTTP: {}", connectionError);
+        if (active) { playback.reportFailure(connectionError); }
+        return !active;
+    }
+
+    bool serviceSession() {
+        if (!session) {
+            return playback.requested() ? failSession(connectionError) : true;
+        }
+        if (const auto* error = session->error()) { return failSession(*error); }
+        if (!client) {
+            client = session->client();
+            if (!client) { return true; }
+        }
+        if (auto error = client->streamError()) { return failSession(std::move(*error)); }
+
+        // Apply at most one complete receiver report per owner tick. The
+        // receive worker waits before publishing IQ that uses the new report.
+        if (const auto next = client->metadataAfter(report ? report->revision : 0)) {
+            const bool changedCenter = !report || report->centerFrequency != next->centerFrequency;
+            if (!changedCenter || sigpath::sourceManager.reportCenterFrequency(double(next->centerFrequency))) {
+                if (double(next->sampleRate) != appliedSampleRate) {
+                    appliedSampleRate = double(next->sampleRate);
+                    core::setInputSampleRate(appliedSampleRate);
+                }
+                report = next;
+                client->acknowledgeMetadata(next->revision);
             }
         }
-        _this->freq = freq;
-        flog::info("SpectranHTTPSourceModule '{0}': Tune: {1}!", _this->name, freq);
+
+        if (auto error = client->takeTuneError()) {
+            tuneError = std::move(*error);
+            flog::warn("Spectran HTTP: {}", tuneError);
+            if (!headless() && report) {
+                sigpath::sourceManager.reportCenterFrequency(double(report->centerFrequency));
+            }
+        }
+
+        if (playback.starting()) {
+            run = client->start(startupFrequency);
+            playback.startedStreaming();
+        }
+        if (playback.waitingForIq() && client->receivedIq(run)) {
+            startupFrequency.reset();
+            playback.receivedIq();
+        }
+        if (playback.overdue()) {
+            if (startupFrequency) {
+                return failSession("Spectran HTTP did not send IQ at " + std::to_string(*startupFrequency) + " Hz");
+            }
+            return failSession("Spectran HTTP did not send IQ samples");
+        }
+        return true;
     }
 
     static void menuHandler(void* ctx) {
-        SpectranHTTPSourceModule* _this = (SpectranHTTPSourceModule*)ctx;
-        bool connected = (_this->client && _this->client->isOpen());
-        gui::mainWindow.playButtonLocked = !connected;
+        static_cast<SpectranHTTPSourceModule*>(ctx)->drawMenu();
+    }
 
-        if (connected) { SmGui::BeginDisabled(); }
-
-        if (SmGui::InputText(CONCAT("##spectran_http_host_", _this->name), _this->hostname, 1023)) {
-            config.edit().set("hostname", _this->hostname);
+    void drawMenu() {
+        const bool active = playback.requested();
+        // SmGui still delivers headless actions for items drawn disabled.
+        char hostDraft[sizeof hostname];
+        std::memcpy(hostDraft, hostname, sizeof hostname);
+        int portDraft = port;
+        if (active) { SmGui::BeginDisabled(); }
+        if (SmGui::InputText(hostLabel.c_str(), hostDraft, sizeof hostDraft) && !active) {
+            std::memcpy(hostname, hostDraft, sizeof hostname);
+            config.edit().set("hostname", std::string(hostname));
         }
         SmGui::SameLine();
         SmGui::FillWidth();
-        if (SmGui::InputInt(CONCAT("##spectran_http_port_", _this->name), &_this->port, 0, 0)) {
-            config.edit().set("port", _this->port);
+        if (SmGui::InputInt(portLabel.c_str(), &portDraft, 0, 0) && !active) {
+            port = portDraft;
+            config.edit().set("port", port);
         }
+        if (active) { SmGui::EndDisabled(); }
 
-        if (connected) { SmGui::EndDisabled(); }
-
-        if (_this->running) { SmGui::BeginDisabled(); }
-        SmGui::FillWidth();
-        if (!connected && SmGui::Button("Connect##spectran_http_source")) {
-            _this->tryConnect();
+        if (active) {
+            SmGui::Text(playback.waitingForIq() && startupFrequency ? "Waiting for tuned IQ..." : playback.status());
         }
-        else if (connected && SmGui::Button("Disconnect##spectran_http_source")) {
-            _this->disconnect();
-        }
-        if (_this->running) { SmGui::EndDisabled(); }
-
-        SmGui::Text("Status:");
-        SmGui::SameLine();
-        if (connected) {
-            SmGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "Connected");
-        }
-        else {
-            SmGui::Text("Not connected");
-        }
+        else if (connectionError.empty()) { SmGui::Text("Not connected"); }
+        else { SmGui::TextColoredF(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", connectionError.c_str()); }
+        if (!tuneError.empty()) { SmGui::TextColoredF(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", tuneError.c_str()); }
     }
 
-    void tryConnect() {
-        try {
-            gotReport = false;
-            client = std::make_shared<SpectranHTTPClient>(hostname, port, &stream);
-            onFreqChangedId = client->onCenterFrequencyChanged.bind(&SpectranHTTPSourceModule::onFreqChanged, this);
-            onSamplerateChangedId = client->onSamplerateChanged.bind(&SpectranHTTPSourceModule::onSamplerateChanged, this);
-            client->startWorker();
-        }
-        catch (std::runtime_error e) {
-            flog::error("Could not connect: {0}", e.what());
-        }
-    }
-
-    void disconnect() {
-        client->onCenterFrequencyChanged.unbind(onFreqChangedId);
-        client->onSamplerateChanged.unbind(onSamplerateChangedId);
-        client->close();
-    }
-
-    void onFreqChanged(double newFreq) {
-        if (lastReportedFreq == newFreq) { return; }
-        lastReportedFreq = newFreq;
-        tuner::tune(tuner::TUNER_MODE_IQ_ONLY, "", newFreq);
-        gotReport = true;
-    }
-
-    void onSamplerateChanged(double newSr) {
-        core::setInputSampleRate(newSr);
-    }
-
-    std::string name;
     bool enabled = true;
-    double sampleRate;
-    SourceManager::SourceHandler handler;
-    bool running = false;
-
-    std::shared_ptr<SpectranHTTPClient> client;
-    HandlerID onFreqChangedId;
-    HandlerID onSamplerateChangedId;
-
-    double freq;
-
-    int64_t lastReportedFreq = 0;
-    bool gotReport;
-
-    char hostname[1024];
+    const std::string hostLabel;
+    const std::string portLabel;
+    char hostname[1024] = "localhost";
     int port = 54664;
-    dsp::stream<dsp::complex_t> stream;
-
+    double appliedSampleRate = 5750000.0;
+    std::shared_ptr<SpectranHTTPClient::Stream> stream = std::make_shared<SpectranHTTPClient::Stream>();
+    SourceManager::SourceHandler handler;
+    std::unique_ptr<SpectranHTTPClient::Session> session;
+    SpectranHTTPClient* client = nullptr;
+    sources::PlaybackRequest playback;
+    uint64_t run = 0;
+    std::optional<SpectranHTTPClient::Metadata> report;
+    std::optional<uint64_t> startupFrequency;
+    std::string connectionError;
+    std::string tuneError;
 };
 
 MOD_EXPORT void _INIT_() {
-    json def = json({});
-    def["devices"] = json({});
-    def["device"] = "";
     config.setPath(core::args["root"].s() + "/spectran_http_config.json");
-    config.load(def);
+    config.load(json({{"hostname", "localhost"}, {"port", 54664}}));
     config.enableAutoSave();
 }
 
@@ -219,7 +261,7 @@ MOD_EXPORT ModuleManager::Instance* _CREATE_INSTANCE_(std::string name) {
 }
 
 MOD_EXPORT void _DELETE_INSTANCE_(ModuleManager::Instance* instance) {
-    delete (SpectranHTTPSourceModule*)instance;
+    delete instance;
 }
 
 MOD_EXPORT void _END_() {

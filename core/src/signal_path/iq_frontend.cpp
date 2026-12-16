@@ -119,6 +119,10 @@ void IQFrontEnd::setInput(dsp::stream<dsp::complex_t>* in) {
 }
 
 void IQFrontEnd::setSampleRate(double sampleRate) {
+    setSampleRate(sampleRate, false);
+}
+
+void IQFrontEnd::setSampleRate(double sampleRate, bool discardQueuedIq) {
     // Temp stop the necessary blocks. Everything below this point allocates --
     // the VFOs rebuild resampler banks and filter delay lines, updateFFTPath()
     // rebuilds the window, the FFT buffers and the plan -- so the restart has
@@ -127,16 +131,34 @@ void IQFrontEnd::setSampleRate(double sampleRate) {
     // for the life of the process.
     std::vector<dsp::block*> blocks;
     blocks.reserve(vfos.size() + 1);
-    blocks.push_back(&dcBlock);
+    if (discardQueuedIq) {
+        blocks.push_back(&inBuf);
+        preproc.forEachEnabledBlock([&](auto& block) { blocks.push_back(&block); });
+        blocks.push_back(&split);
+        blocks.push_back(&fftSink);
+    }
+    else {
+        blocks.push_back(&dcBlock);
+    }
     for (auto& [name, vfo] : vfos) { blocks.push_back(vfo); }
     TempStopGroup guard(std::move(blocks));
+
+    if (discardQueuedIq) {
+        inBuf.discardUnreadInput();
+        inBuf.out.flush();
+        preproc.forEachEnabledBlock([](auto& block) { block.out.flush(); });
+        fftIn.flush();
+        for (const auto& [name, input] : vfoStreams) {
+            if (!isVFORouted(name)) { input->flush(); }
+        }
+    }
 
     // Update the samplerate
     _sampleRate = sampleRate;
     effectiveSr = _sampleRate / _decimRatio;
     dcBlock.setRate(genDCBlockRate(effectiveSr));
     for (auto& [name, vfo] : vfos) {
-        vfo->setInSamplerate(effectiveSr);
+        if (!isVFORouted(name)) { vfo->setInSamplerate(effectiveSr); }
     }
 
     // Reconfigure the FFT
@@ -173,6 +195,41 @@ void IQFrontEnd::setDCBlocking(bool enabled) {
 
 void IQFrontEnd::setInvertIQ(bool enabled) {
     preproc.setBlockEnabled(&conjugate, enabled, [=](dsp::stream<dsp::complex_t>* out){ split.setInput(out); });
+    _invertIQ = enabled;
+}
+
+void IQFrontEnd::setSpectrumProvider(SpectrumProvider* provider) {
+    if (provider == _spectrumProvider) { return; }
+    const bool wasLocal = (_spectrumProvider == nullptr);
+    if (provider && wasLocal) {
+        split.unbindStream(&fftIn);
+        fftSink.stop();
+        fftIn.flush();
+    }
+    else if (!provider) {
+        auto* previous = _spectrumProvider;
+        _spectrumProvider = nullptr;
+        try {
+            updateFFTPath(true, _pendingFFTSize);
+            split.bindStream(&fftIn);
+        }
+        catch (...) {
+            _spectrumProvider = previous;
+            throw;
+        }
+        _pendingFFTSize = -1;
+        if (_running) { fftSink.start(); }
+    }
+    _spectrumProvider = provider;
+    _spectrumQueue.clear();
+}
+
+void IQFrontEnd::setNarrowIQ(bool narrow, double offset, double width) {
+    _narrowIQOffset = narrow ? offset : 0.0;
+    _narrowIQWidth = narrow ? width : 0.0;
+    if (narrow == _narrowIQ) { return; }
+    _narrowIQ = narrow;
+    onNarrowIQChanged.emit(narrow);
 }
 
 void IQFrontEnd::addPreprocessor(dsp::Processor<dsp::complex_t, dsp::complex_t>* processor, bool enabled) {
@@ -278,13 +335,38 @@ void IQFrontEnd::removeVFO(std::string name) {
     // Stop the VFO
     vfo->stop();
 
-    unbindIQStream(vfoIn);
+    // A routed VFO's own stream is not bound.
+    if (routedVFOs.erase(name) == 0) { unbindIQStream(vfoIn); }
     vfoStreams.erase(name);
     vfos.erase(name);
 
     // Delete the VFO and its input stream
     delete vfo;
     delete vfoIn;
+}
+
+bool IQFrontEnd::routeVFOInput(const std::string& name, dsp::stream<dsp::complex_t>* input, double sampleRate) {
+    auto it = vfos.find(name);
+    if (it == vfos.end()) { return false; }
+    dsp::channel::RxVFO* vfo = it->second;
+    dsp::stream<dsp::complex_t>* own = vfoStreams[name];
+    const bool routed = isVFORouted(name);
+    if (input) {
+        // Unbind first, so the splitter never blocks on a stream nobody
+        // reads; setInput() stops and restarts the VFO's worker.
+        if (!routed) { unbindIQStream(own); }
+        vfo->setInput(input);
+        vfo->setInSamplerate(sampleRate);
+        routedVFOs[name] = sampleRate;
+    }
+    else {
+        if (!routed) { return true; }
+        vfo->setInput(own);
+        vfo->setInSamplerate(effectiveSr);
+        routedVFOs.erase(name);
+        bindIQStream(own);
+    }
+    return true;
 }
 
 void IQFrontEnd::setFFTSize(int size) {
@@ -308,6 +390,7 @@ void IQFrontEnd::flushInputBuffer() {
 }
 
 void IQFrontEnd::start() {
+    _running = true;
     // Start input buffer
     inBuf.start();
 
@@ -323,10 +406,11 @@ void IQFrontEnd::start() {
     }
 
     // Start FFT chain
-    fftSink.start();
+    if (!_spectrumProvider) { fftSink.start(); }
 }
 
 void IQFrontEnd::stop() {
+    _running = false;
     // Stop input buffer
     inBuf.stop();
 
@@ -400,10 +484,8 @@ void IQFrontEnd::runFFT() {
     // normalized to unity coherent gain, so no 1/N normalization here.
     if (fftBuf) {
         volk_32fc_s32f_power_spectrum_32f(fftBuf, (lv_32fc_t*)fftOutBuf.get(), 1.0f, _fftSize);
+        _releaseFFTBuffer(_fftCtx);
     }
-
-    // Release buffer
-    _releaseFFTBuffer(_fftCtx);
 }
 
 void IQFrontEnd::genFFTWindow(float* buf, int size) {
@@ -434,6 +516,13 @@ void IQFrontEnd::genFFTWindow(float* buf, int size) {
 }
 
 void IQFrontEnd::updateFFTPath(bool updateWaterfall, int newFFTSize) {
+    // A provider owns the waterfall and fftIn gets no samples: keep the
+    // request for setSpectrumProvider(nullptr), which rebuilds everything.
+    if (_spectrumProvider) {
+        if (newFFTSize > 0) { _pendingFFTSize = newFFTSize; }
+        return;
+    }
+
     // Temp stop branch. Scope guards, not bare tempStop()/tempStart(): the
     // reallocations below throw on OOM, and a throw past a bare tempStart()
     // leaves the FFT path stopped for good -- a frozen waterfall on top of

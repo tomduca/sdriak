@@ -19,20 +19,25 @@
 //
 // Part of SDRIAK. GPL-3.0-or-later.
 #include "engine/decode_cw.h"
+#include "engine/decode_bell.h"
 #ifdef CW_ENGINE_DEEPCW
 #include "engine/decode_deepcw.h"
 #include "engine/decode_deepcw2.h"
 #endif
 #include "engine/channelizer.h"
+#include "engine/impulse_repair.h"
+#include "engine/oracle.h"
 #include "engine/callsign.h"
 #include "sdriak/fir_bandpass.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -49,6 +54,14 @@ struct Path {                          // one Watterson path
     double shift_hz = 0.0;             // Doppler shift
     double delay_ms = 0.0;             // differential delay
 };
+
+// Impulse shapes (--impulse ...:<shape>): one wideband sample; the pulse as
+// a receiver delivers it (band-limited, ringing, at a random sub-sample
+// time); a sky-wave sferic (2–4 such pulses 0.5–3 ms apart).
+enum ImpShape { kImpDelta = 0, kImpRx = 1, kImpSferic = 2 };
+// The rx pulse: half-length in samples, low-pass edge as a fraction of the rate.
+constexpr int kImpHalf = 24;
+constexpr double kImpFc = 0.45;
 
 struct Options {
     std::string cfg = "v3";
@@ -69,6 +82,30 @@ struct Options {
     double imp_rate = 0.0;             // impulses per second
     double imp_db = 0.0;               // impulse amplitude over the wideband noise rms
     bool imp_periodic = false;         // a regular train (ignition) instead of Poisson
+    bool imp_crash = false;            // static crashes: imp_rate flashes per second
+    int imp_shape = 0;                 // ImpShape: delta, receiver-shaped, sferic
+    double clip_db = 0.0;              // > 0: ADC clipping, this far over the wideband noise rms
+    bool repair = false;               // ImpulseRepair on the wideband stream before the channelizer
+    bool time = false;                 // --time: the decoder's own CPU per over, to stderr
+    double drift_hz_s = 0.0;           // the target's frequency drift, Hz/s
+    double gain_db = 0.0;              // the whole input scaled by this, dB
+    std::string text = "payload";      // --text: payload | random | letters | qso
+    double wpm_step = 0.0;             // > 0: the text's second half at this speed, 2 s after the first
+    double step_s = -1.0, step_db = 0.0;   // a level step at step_s (< 0: none)
+    bool step_noise = false;           // … of the noise, not the target
+    double agc_db = 0.0, agc_ms = 0.0; // receiver AGC: its threshold over the noise rms, its decay
+    double chirp_hz = 0.0, chirp_ms = 0.0;   // each key-down's offset and its decay
+    bool cochannel = false;            // a second keyed station in the target's channel
+    double cochannel_db = 0.0, cochannel_hz = 0.0;  // its level over the target, its offset
+    int qrm_n = 0;                     // other keyed CW stations in other channels
+    double qrm_db = 30.0;              // their SNR500, the strongest
+    double qrm_range = 0.0;            // and how far below it they spread
+    double repair_thr_db = 12.0;       // its detection threshold
+    double repair_split_db = 25.0;     // its strong-signal split (0: none)
+    double repair_holdoff_ms = 8.0;    // its pause after a rejected gap
+    int repair_order = 32;             // its AR model order
+    double classa_a = 0.0;             // > 0: Middleton Class A noise, impulsive index A
+    double classa_gamma = 0.0;         //      and Gaussian-to-impulsive power ratio Γ
     std::string bed;                   // cf32 IQ recording at `rate`
     double noise_only_s = 0.0;         // > 0: decode this much noise, count characters
     bool show = false;
@@ -161,15 +198,90 @@ bool parse_args(int argc, char **argv, Options &o) {
         else if (a == "--lead") o.lead_s = std::atof(val());
         else if (a == "--tail") o.tail_s = std::atof(val());
         else if (a == "--jitter") o.jitter = std::atof(val());
+        else if (a == "--wpm-step") o.wpm_step = std::atof(val());
         else if (a == "--edge") o.edge_ms = std::atof(val());
         else if (a == "--preamble-db") o.preamble_db = std::atof(val());
         else if (a == "--fade") { if (!parse_fade(val(), o.paths)) { std::fprintf(stderr, "bad --fade\n"); return false; } }
-        else if (a == "--impulse") {            // poisson:<rate>:<dB> | periodic:<rate>:<dB>
+        else if (a == "--impulse") {    // poisson|periodic|crash:<rate>:<dB>[:delta|rx|sferic]
             const std::string s = val();
             o.imp_periodic = s.rfind("periodic:", 0) == 0;
+            o.imp_crash = s.rfind("crash:", 0) == 0;
             const char *p = std::strchr(s.c_str(), ':');
-            if (!p || std::sscanf(p + 1, "%lf:%lf", &o.imp_rate, &o.imp_db) != 2) {
+            char shape[16] = "";
+            if (!p || std::sscanf(p + 1, "%lf:%lf:%15s", &o.imp_rate, &o.imp_db, shape) < 2) {
                 std::fprintf(stderr, "bad --impulse\n");
+                return false;
+            }
+            const std::string sh = shape;
+            if (sh.empty() || sh == "delta") o.imp_shape = kImpDelta;
+            else if (sh == "rx") o.imp_shape = kImpRx;
+            else if (sh == "sferic") o.imp_shape = kImpSferic;
+            else { std::fprintf(stderr, "bad --impulse shape %s\n", shape); return false; }
+        }
+        else if (a == "--clip") o.clip_db = std::atof(val());
+        else if (a == "--qrm") {                                  // <N>:<SNR500 dB>[:<range dB>]
+            if (std::sscanf(val(), "%d:%lf:%lf", &o.qrm_n, &o.qrm_db, &o.qrm_range) < 2 || o.qrm_n < 0) {
+                std::fprintf(stderr, "bad --qrm\n");
+                return false;
+            }
+        }
+        else if (a.rfind("--repair-order=", 0) == 0) {    // its AR model order
+            o.repair = true;
+            o.repair_order = std::atoi(a.c_str() + 15);
+        }
+        else if (a.rfind("--repair-holdoff=", 0) == 0) {  // its pause after a rejected gap, ms
+            o.repair = true;
+            o.repair_holdoff_ms = std::atof(a.c_str() + 17);
+        }
+        else if (a.rfind("--repair-split=", 0) == 0) {    // the strong-signal split, dB (0: off)
+            o.repair = true;
+            o.repair_split_db = std::atof(a.c_str() + 15);
+        }
+        else if (a.rfind("--repair", 0) == 0) {           // --repair[=<threshold dB>]
+            o.repair = true;
+            if (a.size() > 9 && a[8] == '=') o.repair_thr_db = std::atof(a.c_str() + 9);
+        }
+        else if (a == "--time") o.time = true;
+        else if (a == "--drift") o.drift_hz_s = std::atof(val());     // Hz/s
+        else if (a == "--gain") o.gain_db = std::atof(val());         // dB, the whole input
+        else if (a == "--text") {                                   // payload | random | letters | qso
+            const std::string t = val();
+            if (t != "payload" && t != "random" && t != "letters" && t != "qso") {
+                std::fprintf(stderr, "bad --text (payload, random, letters, qso)\n");
+                return false;
+            }
+            o.text = t;
+        }
+        else if (a == "--step") {                                   // <s>:<dB>:<sig|noise>
+            char what[16] = "sig";
+            if (std::sscanf(val(), "%lf:%lf:%15s", &o.step_s, &o.step_db, what) < 2 || o.step_s < 0) {
+                std::fprintf(stderr, "bad --step\n");
+                return false;
+            }
+            o.step_noise = std::strcmp(what, "noise") == 0;
+        }
+        else if (a == "--agc") {                                    // <dB>:<ms>
+            if (std::sscanf(val(), "%lf:%lf", &o.agc_db, &o.agc_ms) != 2 || o.agc_ms <= 0) {
+                std::fprintf(stderr, "bad --agc\n");
+                return false;
+            }
+        }
+        else if (a == "--chirp") {                                  // <Hz>:<ms>
+            if (std::sscanf(val(), "%lf:%lf", &o.chirp_hz, &o.chirp_ms) != 2 || o.chirp_ms <= 0) {
+                std::fprintf(stderr, "bad --chirp\n");
+                return false;
+            }
+        }
+        else if (a == "--cochannel") {                              // <dB>:<Hz>
+            if (std::sscanf(val(), "%lf:%lf", &o.cochannel_db, &o.cochannel_hz) != 2) {
+                std::fprintf(stderr, "bad --cochannel\n");
+                return false;
+            }
+            o.cochannel = true;
+        }
+        else if (a == "--classa") {                                 // <A>:<Gamma>
+            if (std::sscanf(val(), "%lf:%lf", &o.classa_a, &o.classa_gamma) != 2 || o.classa_a <= 0) {
+                std::fprintf(stderr, "bad --classa\n");
                 return false;
             }
         }
@@ -198,6 +310,81 @@ const char *morse(char c) {
 }
 
 // 12 tokens: callsign-like (1–2 letters, a digit, 1–3 letters) or traffic words.
+// Random groups in place of the payload (--text random): 12 groups of 2–6
+// characters from A–Z and 0–9, no words, no callsign structure.
+std::string random_payload(std::mt19937 &rng) {
+    const char *A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    std::string s;
+    for (int t = 0; t < 12; t++) {
+        if (!s.empty()) s += ' ';
+        const int n = 2 + static_cast<int>(rng() % 5);
+        for (int i = 0; i < n; i++) s += A[rng() % 36];
+    }
+    return s;
+}
+
+// Random letter groups (--text letters): 12 groups of 2–6 letters A–Z.
+std::string letters_payload(std::mt19937 &rng) {
+    const char *A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::string s;
+    for (int t = 0; t < 12; t++) {
+        if (!s.empty()) s += ' ';
+        const int n = 2 + static_cast<int>(rng() % 5);
+        for (int i = 0; i < n; i++) s += A[rng() % 26];
+    }
+    return s;
+}
+
+// A callsign with a real prefix shape and a 1–3 letter suffix.
+std::string qso_call(std::mt19937 &rng) {
+    static const char *P[] = { "OK1", "OK2", "OL5", "OM3", "DL1", "DK2", "DJ5", "G3", "G4", "M0", "F5", "F6", "I2",
+                               "IK4", "EA3", "EA5", "SP9", "SQ2", "HA5", "HA8", "ON4", "PA3", "LZ1", "YU1", "S5",
+                               "9A2", "UA3", "UR5", "LY2", "ES1", "OH2", "SM5", "LA9", "OZ1", "W1", "W6", "K3",
+                               "N2", "AA4", "KB9", "VE3", "VE7", "JA1", "JH8", "VK2", "VK3", "ZL1", "PY2", "LU1",
+                               "ZS6", "4X4", "UN7", "BV2" };
+    const char *L = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::string c = P[rng() % (sizeof P / sizeof *P)];
+    const int n = 1 + static_cast<int>(rng() % 3);
+    for (int i = 0; i < n; i++) c += L[rng() % 26];
+    return c;
+}
+
+// Usual amateur exchanges (--text qso): two different of a CQ call, a contest
+// exchange, a ragchew report, a sign-off and a QRZ, filled with callsigns,
+// reports, serials, names and towns. A–Z and 0–9 only (no "?" or "/").
+std::string qso_payload(std::mt19937 &rng) {
+    static const char *NAME[] = { "PETR", "JAN", "PAVEL", "JOHN", "BOB", "HANS", "MIKE", "TOM", "KARL", "IVAN",
+                                  "LUIS", "MARCO", "JOSE", "PIERRE", "KEN", "OLE", "ANDY", "STEVE" };
+    static const char *QTH[] = { "PRAGUE", "BRNO", "BERLIN", "LONDON", "PARIS", "ROMA", "WIEN", "MADRID", "OSLO",
+                                 "WARSAW", "TOKYO", "SYDNEY", "BOSTON", "OTTAWA", "LYON", "MUNICH", "ZAGREB" };
+    static const char *RST[] = { "599", "5NN", "579", "559", "589", "449", "339", "569" };
+    auto pick = [&](const char *const *a, size_t n) { return std::string(a[rng() % n]); };
+    auto serial = [&]() {
+        char b[8];
+        std::snprintf(b, sizeof b, "%03u", 1 + static_cast<unsigned>(rng() % 999));
+        return std::string(b);
+    };
+    const std::string me = qso_call(rng), dx = qso_call(rng);
+    const std::string rst = pick(RST, sizeof RST / sizeof *RST);
+    std::string s;
+    const unsigned first = static_cast<unsigned>(rng() % 5);
+    const unsigned kinds[2] = { first, static_cast<unsigned>((first + 1 + rng() % 4) % 5) };   // two different parts
+    for (unsigned kind : kinds) {
+        if (!s.empty()) s += ' ';
+        switch (kind) {
+        case 0: s += "CQ CQ DE " + me + " " + me + " K"; break;
+        case 1: s += dx + " TU 5NN " + serial() + " " + me; break;
+        case 2:
+            s += dx + " DE " + me + " GM TNX FER CALL UR RST " + rst + " " + rst + " NAME " +
+                 pick(NAME, sizeof NAME / sizeof *NAME) + " QTH " + pick(QTH, sizeof QTH / sizeof *QTH) + " BK";
+            break;
+        case 3: s += "R R TNX FER QSO 73 73 " + dx + " DE " + me + " SK"; break;
+        default: s += "QRZ DE " + me + " " + me + " TEST"; break;
+        }
+    }
+    return s;
+}
+
 std::string payload(std::mt19937 &rng) {
     static const char *W[] = {"CQ", "DE", "TEST", "5NN", "TU", "K", "UR", "RST"};
     const char *L = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -256,6 +443,71 @@ std::vector<float> envelope(const std::string &text, double wpm, double rate, do
     return o;
 }
 
+
+// The keying of envelope() as on/off runs, with the same random draws, for
+// keying rendered sample by sample (--qrm: hundreds of stations would not
+// fit in memory as full envelopes).
+std::vector<std::pair<long, unsigned char>> envelope_runs(const std::string &text, double wpm, double rate,
+                                                          double jitter, double lead_s, double /*edge_ms*/,
+                                                          std::mt19937 &rng) {
+    std::uniform_real_distribution<double> uj(-jitter, jitter);
+    const double dit = 1.2 / wpm * rate;
+    std::vector<std::pair<long, unsigned char>> r;
+    auto run = [&](double n, unsigned char v) {
+        n *= 1.0 + uj(rng);
+        r.emplace_back(std::max(0L, std::lround(n)), v);
+    };
+    run(lead_s * rate, 0);
+    for (char c : text) {
+        if (c == ' ') { run(4 * dit, 0); continue; }
+        const char *m = morse(c);
+        if (!m) continue;
+        for (const char *p = m; *p; p++) {
+            run(*p == '-' ? 3 * dit : dit, 1);
+            if (p[1]) run(dit, 0);
+        }
+        run(3 * dit, 0);
+    }
+    run(2.0 * rate, 0);
+    return r;
+}
+
+// envelope()'s output from its runs, one sample at a time: the raised-cosine
+// edge filter computed only where the last L keying samples differ, so the
+// values are envelope()'s exactly.
+struct KeyingRender {
+    std::vector<std::pair<long, unsigned char>> runs;
+    size_t ri = 0;
+    long left = 0;
+    unsigned char cur = 0;
+    std::vector<unsigned char> ring;
+    int pos = 0, ones = 0;
+
+    float next(const std::vector<float> &w, double sum) {
+        unsigned char b = 0;
+        while (left == 0 && ri < runs.size()) {
+            left = runs[ri].first;
+            cur = runs[ri].second;
+            ri++;
+        }
+        if (left > 0) {
+            b = cur;
+            left--;
+        }
+        const int L = static_cast<int>(w.size());
+        if (L < 3) return b;
+        if (ring.empty()) ring.assign(L, 0);
+        ones += b - ring[pos];
+        ring[pos] = b;
+        const int newest = pos;
+        pos = (pos + 1) % L;
+        if (ones == 0) return 0.0f;
+        if (ones == L) return 1.0f;     // envelope() sums the same weights as its normaliser
+        double a = 0;
+        for (int k = 0; k < L; k++) a += w[k] * static_cast<float>(ring[(newest - k + L) % L]);
+        return static_cast<float>(a / sum);
+    }
+};
 // --- the channel ------------------------------------------------------------------
 
 // One Watterson path's complex gain for n samples at rate: complex white
@@ -399,6 +651,7 @@ struct Result {
     size_t ref_len = 0, pay_len = 0;
     int dist = 0, pay_dist = 0;
     std::string ref, hyp;
+    double audio_s = 0.0, decode_s = 0.0;  // the over's length; the time spent in the decoder (--time)
 };
 
 std::unique_ptr<SkimDecodeBackend> make_backend(const std::string &name) {
@@ -453,11 +706,95 @@ std::unique_ptr<SkimDecodeBackend> make_backend(const std::string &name) {
         return be;
     }
 #endif
+    // E. L. Bell's 1977 decoder (BELL.md). "bell" as corrected against the
+    // thesis listing, with the front end's clamps; "bell:listing" without
+    // them; "bell:port" as morse-wip has it. Further suffixes switch one
+    // part each: ":sign" morse-wip's xtrans sign, ":noclamp" neither clamp,
+    // ":paths<N>", ":noif" no emulation of Bell's IF filter, ":wpm<lo>-<hi>"
+    // the speeds a path may move to, ":q<x>" MODEL's amplitude process
+    // noise per 5 ms during a mark, ":qbank" four q classes (1e-4, 3e-4,
+    // 1e-3, 3e-3) chosen by the posterior, ":qbank<x>/<y>/..." others,
+    // ":qsw<x>" their switch probability at an element change; ":coh" the
+    // coherent variant, ":noafc" without its AFC, ":imp<eps>" and
+    // ":kappa<k>" its impulse mixture (":impscore" for scoring only),
+    // ":repw" weighing samples --repair rebuilt by 1 − their share,
+    // ":rate<Hz>" its sample
+    // rate (125), ":spread<B>" its Doppler
+    // spread (Hz),
+    // ":spreads<x>/<y>/..." spread classes, ":match<ms>" its AR(1) match lag.
+    if (name.rfind("bell", 0) == 0) {
+        BellBackendConfig c;
+        for (size_t at = name.find(':'); at != std::string::npos;) {
+            const size_t next = name.find(':', at + 1);
+            const std::string suf = name.substr(at + 1, next == std::string::npos ? std::string::npos : next - at - 1);
+            if (suf == "port") c = BellBackendConfig::port();
+            else if (suf == "listing") c = BellBackendConfig::listing();
+            else if (suf == "sign") c.decoder.port_xtrans_sign = true;
+            else if (suf == "noclamp") { c.decoder.clamp_z = false; c.agc_clamp = false; }
+            else if (suf == "noif") c.if_filter = false;
+            else if (suf.rfind("paths", 0) == 0) c.decoder.paths = std::atoi(suf.c_str() + 5);
+            else if (suf == "qbank") c.decoder.q_bank = {0.0001f, 0.0003f, 0.001f, 0.003f};
+            else if (suf.rfind("qbank", 0) == 0) {                  // qbank<x>/<y>/...
+                c.decoder.q_bank.clear();
+                for (size_t p = 5; p < suf.size();) {
+                    const size_t e = std::min(suf.find('/', p), suf.size());
+                    c.decoder.q_bank.push_back(static_cast<float>(std::atof(suf.substr(p, e - p).c_str())));
+                    p = e + 1;
+                }
+            }
+            else if (suf.rfind("qsw", 0) == 0) c.decoder.q_switch = static_cast<float>(std::atof(suf.c_str() + 3));
+            else if (suf == "coh") c.decoder.coherent = true;
+            else if (suf == "noafc") c.coh_afc = false;
+            else if (suf == "gate") c.gate = true;
+            else if (suf == "cafc") c.coarse_afc = true;
+            else if (suf == "mspread") c.measure_spread = true;
+            else if (suf == "ofreq") c.oracle_freq = true;
+            else if (suf == "ogain") c.oracle_gain = true;
+            else if (suf == "slock") c.decoder.speed_lock = true;
+            else if (suf.rfind("srel", 0) == 0) c.decoder.speed_lock_release_s = static_cast<float>(std::atof(suf.c_str() + 4));
+            else if (suf.rfind("slock", 0) == 0) {
+                c.decoder.speed_lock = true;
+                c.decoder.speed_lock_span = static_cast<float>(std::atof(suf.c_str() + 5));
+            }
+            else if (suf == "dlearn") c.decoder.dur_learn = true;
+            else if (suf.rfind("dlearn", 0) == 0) {
+                c.decoder.dur_learn = true;
+                c.decoder.dur_learn_max = static_cast<float>(std::atof(suf.c_str() + 6));
+            }
+            else if (suf.rfind("dsharp", 0) == 0) c.decoder.dur_sharpness = static_cast<float>(std::atof(suf.c_str() + 6));
+            else if (suf.rfind("delay", 0) == 0) c.decoder.ndelay = std::atoi(suf.c_str() + 5);
+            else if (suf.rfind("floor", 0) == 0) c.decoder.coh_floor_ratio = static_cast<float>(std::atof(suf.c_str() + 5));
+            else if (suf == "impscore") c.decoder.coh_imp_update = false;
+            else if (suf == "repw") c.decoder.coh_repair_weight = true;
+            else if (suf.rfind("imp", 0) == 0) c.decoder.coh_imp_eps = static_cast<float>(std::atof(suf.c_str() + 3));
+            else if (suf.rfind("kappa", 0) == 0) c.decoder.coh_imp_kappa = static_cast<float>(std::atof(suf.c_str() + 5));
+            else if (suf.rfind("rate", 0) == 0) c.coh_rate_hz = std::atof(suf.c_str() + 4);
+            else if (suf.rfind("spreads", 0) == 0) {                // spreads<x>/<y>/...
+                c.decoder.coh_spreads.clear();
+                for (size_t p = 7; p < suf.size();) {
+                    const size_t e = std::min(suf.find('/', p), suf.size());
+                    c.decoder.coh_spreads.push_back(static_cast<float>(std::atof(suf.substr(p, e - p).c_str())));
+                    p = e + 1;
+                }
+            }
+            else if (suf.rfind("spread", 0) == 0) c.decoder.coh_spread = static_cast<float>(std::atof(suf.c_str() + 6));
+            else if (suf.rfind("match", 0) == 0) c.decoder.coh_match_ms = static_cast<float>(std::atof(suf.c_str() + 5));
+            else if (suf.size() > 1 && suf[0] == 'q') c.decoder.mark_q = static_cast<float>(std::atof(suf.c_str() + 1));
+            else if (suf.rfind("wpm", 0) == 0 && suf.find('-') != std::string::npos) {
+                c.decoder.wpm_min = std::atoi(suf.c_str() + 3);
+                c.decoder.wpm_max = std::atoi(suf.c_str() + suf.find('-') + 1);
+            }
+            else { std::fprintf(stderr, "unknown bell switch: %s\n", suf.c_str()); std::exit(2); }
+            at = next;
+        }
+        return std::make_unique<SkimBellBackend>(c);
+    }
     CwDecoderConfig cfg;
     const bool v3 = name.rfind("v3", 0) == 0;
     cfg = v3 ? cw_preset_v3() : cw_preset_v2();
     if (name.size() > 3 && name[2] == ':') cfg.envelope.narrow_fc = std::atof(name.c_str() + 3);
     cfg = cw_config_from_env(cfg, v3 ? 3 : 2);          // SKIM_V2_* / SKIM_V3_* switches
+    cfg.diag.oracle = SkimOracle::from_env();           // SKIM_ORACLE (null when unset)
     return v3 ? skim_decode_cw_v3_new(cfg, nullptr) : skim_decode_cw_v2_new(cfg, nullptr);
 }
 
@@ -472,14 +809,42 @@ Result run_over(const Options &o, const SkimDecodeBackend &backend, double wpm, 
     if (o.noise_only_s > 0) {
         env.assign(static_cast<size_t>(o.noise_only_s * o.rate), 0.0f);
     } else {
-        r.ref = "VVV " + payload(rng);
-        env = envelope(r.ref, wpm, o.rate, o.jitter, o.lead_s, o.edge_ms, rng);
+        r.ref = "VVV " + (o.text == "random"  ? random_payload(rng)
+                        : o.text == "letters" ? letters_payload(rng)
+                        : o.text == "qso"     ? qso_payload(rng)
+                                              : payload(rng));
+        if (o.wpm_step > 0) {
+            // --wpm-step: the words after the middle at the other speed,
+            // after the first half's 2 s of silence
+            size_t cut = r.ref.find(' ', r.ref.size() / 2);
+            if (cut == std::string::npos) cut = r.ref.size();
+            env = envelope(r.ref.substr(0, cut), wpm, o.rate, o.jitter, o.lead_s, o.edge_ms, rng);
+            if (cut < r.ref.size()) {
+                const auto e2 = envelope(r.ref.substr(cut + 1), o.wpm_step, o.rate, o.jitter, 0.0, o.edge_ms, rng);
+                env.insert(env.end(), e2.begin(), e2.end());
+            }
+        } else {
+            env = envelope(r.ref, wpm, o.rate, o.jitter, o.lead_s, o.edge_ms, rng);
+        }
         env.resize(env.size() + static_cast<size_t>(o.tail_s * o.rate), 0.0f);
     }
 
-    auto ch = SkimChannelizer::create_ex(o.rate, 125.0, o.passband, o.taps);
+    // the wideband impulse repair before the filter bank (--repair)
+    ImpulseRepair::Config rc;
+    rc.thr_db = o.repair_thr_db;
+    rc.split_db = o.repair_split_db;
+    rc.hold_off_ms = o.repair_holdoff_ms;
+    rc.order = o.repair_order;
+    auto ch = SkimChannelizer::create_ex(o.rate, 125.0, o.passband, o.taps, o.repair ? &rc : nullptr);
     if (!ch) { std::fprintf(stderr, "bad channelizer geometry\n"); std::exit(2); }
     auto dec = backend.channel_new(ch->out_rate());
+    const ImpulseRepair *repair = ch->repair();
+    // The bounds' truth (Bell :ofreq, :ogain): the target alone through a
+    // second filter bank, handed to the channel as its reference.
+    const bool want_ref = o.cfg.find(":ofreq") != std::string::npos || o.cfg.find(":ogain") != std::string::npos;
+    auto chr = want_ref ? SkimChannelizer::create_ex(o.rate, 125.0, o.passband, o.taps) : nullptr;
+    std::vector<float> riq(want_ref ? 2 * 512 : 0), rbuf(want_ref ? 2 * 4096 : 0);
+    std::vector<float> wch(4096);           // the channel frames' repair weights
     const double enbw = channel_enbw(o);
     const double chan_hz = ch->offset_hz(o.channel);
 
@@ -517,6 +882,8 @@ Result run_over(const Options &o, const SkimDecodeBackend &backend, double wpm, 
     } else {
         dec->set_floor(2.0 * sigma * sigma * enbw / o.rate);
     }
+    // the floor as told, before --gain, --step and --agc move the noise
+    const double floor0 = bed.empty() ? 2.0 * sigma * sigma * enbw / o.rate : 0.0;
     std::normal_distribution<double> g(0.0, sigma > 0 ? sigma : 1.0);
 
     // fading paths (delayed copies of the keyed tone)
@@ -527,9 +894,67 @@ Result run_over(const Options &o, const SkimDecodeBackend &backend, double wpm, 
         delay.push_back(static_cast<size_t>(std::lround(p.delay_ms * 1e-3 * o.rate)));
     }
 
-    // impulses: sample indices and complex amplitudes
+    // impulses: single samples (delta), or a waveform for the shaped kinds
     std::vector<std::pair<size_t, cplx>> imps;
-    if (o.imp_rate > 0) {
+    std::vector<cplx> impw;
+    const bool shaped = o.imp_rate > 0 && (o.imp_shape != kImpDelta || o.imp_crash);
+    if (shaped) {
+        impw.assign(env.size(), cplx());
+        const double rms = sigma > 0 ? sigma * std::sqrt(2.0) : 1.0;
+        const double a = rms * std::pow(10.0, o.imp_db / 20.0);
+        std::uniform_real_distribution<double> u(0.0, 1.0);
+        // The receiver's pulse response: a low-pass to ±0.45 of the rate,
+        // a Hamming-windowed sinc over ±3 ms at 8 kHz, peak 1.
+        auto h = [](double x) {
+            if (std::fabs(x) >= kImpHalf) return 0.0;
+            const double s = std::fabs(x) < 1e-9 ? 1.0 : std::sin(2 * SKIM_PI * kImpFc * x) / (2 * SKIM_PI * kImpFc * x);
+            return s * (0.54 + 0.46 * std::cos(SKIM_PI * x / kImpHalf));
+        };
+        auto add_rx = [&](double t, cplx c) {          // one receiver-shaped pulse at t seconds
+            const double centre = t * o.rate;
+            const long n0 = static_cast<long>(std::floor(centre));
+            const double d = centre - static_cast<double>(n0);
+            for (int k = -kImpHalf; k <= kImpHalf; k++) {
+                const long idx = n0 + k;
+                if (idx < 0 || idx >= static_cast<long>(impw.size())) continue;
+                impw[static_cast<size_t>(idx)] += c * h(static_cast<double>(k) - d);
+            }
+        };
+        auto add_sferic = [&](double t, double peak) {  // 2–4 copies, 0.5–3 ms apart
+            const int copies = 2 + static_cast<int>(u(rng_ch) * 3.0);
+            for (int i = 0; i < copies; i++) {
+                if (i) t += (0.5 + 2.5 * u(rng_ch)) * 1e-3;
+                const double ai = i ? peak * (0.3 + 0.7 * u(rng_ch)) : peak;
+                add_rx(t, std::polar(ai, 2 * SKIM_PI * u(rng_ch)));
+            }
+        };
+        const double dur = static_cast<double>(env.size()) / o.rate;
+        double t = 0;
+        while (true) {
+            t += o.imp_periodic ? (1.0 / o.imp_rate) * (1.0 + 0.02 * (u(rng_ch) - 0.5))
+                                : -std::log(1.0 - u(rng_ch)) / o.imp_rate;
+            if (t >= dur) break;
+            const double peak = a * (0.5 + u(rng_ch));
+            if (o.imp_crash) {
+                // A flash: 3–6 return strokes 40–60 ms apart, each a sferic,
+                // and 10–30 weaker in-cloud pulses (−5 to −20 dB) over it.
+                const int strokes = 3 + static_cast<int>(u(rng_ch) * 4.0);
+                double ts = t;
+                for (int s = 0; s < strokes; s++) {
+                    if (s) ts += (40.0 + 20.0 * u(rng_ch)) * 1e-3;
+                    add_sferic(ts, a * (0.5 + u(rng_ch)));
+                }
+                const int weak = 10 + static_cast<int>(u(rng_ch) * 21.0);
+                for (int w = 0; w < weak; w++)
+                    add_rx(t + (ts - t) * u(rng_ch), std::polar(a * std::pow(10.0, -(5.0 + 15.0 * u(rng_ch)) / 20.0),
+                                                                2 * SKIM_PI * u(rng_ch)));
+            } else if (o.imp_shape == kImpSferic) {
+                add_sferic(t, peak);
+            } else {
+                add_rx(t, std::polar(peak, 2 * SKIM_PI * u(rng_ch)));
+            }
+        }
+    } else if (o.imp_rate > 0) {
         const double rms = sigma > 0 ? sigma * std::sqrt(2.0) : 1.0;
         const double a = rms * std::pow(10.0, o.imp_db / 20.0);
         std::uniform_real_distribution<double> u(0.0, 1.0);
@@ -543,34 +968,139 @@ Result run_over(const Options &o, const SkimDecodeBackend &backend, double wpm, 
         }
     }
     size_t next_imp = 0;
+    std::poisson_distribution<int> classa(o.classa_a > 0 ? o.classa_a : 1.0);
+    const double clip = (sigma > 0 ? sigma * std::sqrt(2.0) : 1.0) * std::pow(10.0, o.clip_db / 20.0);
 
     const size_t pre_n = o.preamble_db > 0 ? static_cast<size_t>((o.lead_s + 40 * 1.2 / wpm) * o.rate) : 0;
     const double pre_gain = o.preamble_db > 0 ? std::pow(10.0, -o.preamble_db / 20.0) : 1.0;
     const double w0 = 2 * SKIM_PI * (chan_hz + foff) / o.rate;
+    // The target's phase beyond w0·k (--drift, --chirp): a linear ramp, and
+    // at each key-down an offset decaying from its onset.
+    std::vector<double> xph;
+    if (o.drift_hz_s != 0.0 || o.chirp_hz != 0.0) {
+        xph.assign(env.size(), 0.0);
+        double acc = 0.0, since = 1e300;
+        const double tau = o.chirp_ms * 1e-3 * o.rate;
+        for (size_t k = 0; k < env.size(); k++) {
+            if (env[k] > 0.0f && (k == 0 || env[k - 1] == 0.0f)) since = 0.0;
+            double f = o.drift_hz_s * static_cast<double>(k) / o.rate;
+            if (o.chirp_hz != 0.0 && since < 50.0 * tau) f += o.chirp_hz * std::exp(-since / tau);
+            xph[k] = acc;
+            acc += 2 * SKIM_PI * f / o.rate;
+            since += 1.0;
+        }
+    }
+
+    // other stations (--qrm): keyed CW in other channels, at least two
+    // channels away, each with its own text, speed and level
+    struct Qrm { KeyingRender key; double amp, w; };
+    std::vector<Qrm> qrm;
+    // envelope()'s edge filter, for the stations' keying
+    std::vector<float> qw;
+    double qsum = 0;
+    {
+        const int L = std::max(1, static_cast<int>(o.edge_ms * 1e-3 * o.rate));
+        if (L >= 3) {
+            qw.resize(L);
+            for (int i = 0; i < L; i++) {
+                qw[i] = static_cast<float>(0.5f - 0.5f * std::cos(2 * SKIM_PI * i / (L - 1)));
+                qsum += qw[i];
+            }
+        }
+    }
+    if (o.qrm_n > 0) {
+        std::mt19937 rq(9000 + seed);
+        std::uniform_real_distribution<double> uq(0.0, 1.0);
+        const unsigned m = ch->count();
+        for (int q = 0; q < o.qrm_n; q++) {
+            unsigned c = 0;
+            for (int tries = 0; tries < 1000; tries++) {
+                c = static_cast<unsigned>(rq() % m);
+                if (std::fabs(ch->offset_hz(c) - chan_hz) >= 2.5 * 125.0) break;
+            }
+            const double f = ch->offset_hz(c) + 60.0 * (uq(rq) - 0.5);
+            const double lvl = o.qrm_db - o.qrm_range * uq(rq);
+            const double wq = 15.0 + 20.0 * uq(rq);
+            Qrm s;
+            size_t len = 0;
+            while (len < env.size()) {                // over after over, to the end
+                const auto r = envelope_runs(payload(rq), wq, o.rate, o.jitter, 0.3 + uq(rq), o.edge_ms, rq);
+                for (const auto &p : r) len += static_cast<size_t>(p.first);
+                s.key.runs.insert(s.key.runs.end(), r.begin(), r.end());
+            }
+            s.amp = amp * std::pow(10.0, (lvl - snr500) / 20.0);
+            s.w = 2 * SKIM_PI * f / o.rate;
+            qrm.push_back(std::move(s));
+        }
+    }
+    // a second station in the target's own channel (--cochannel): its own
+    // text and speed, cochannel_hz from the target, cochannel_db over it
+    if (o.cochannel) {
+        std::mt19937 rc(9500 + seed);
+        std::uniform_real_distribution<double> uc(0.0, 1.0);
+        const double wc = 15.0 + 20.0 * uc(rc);
+        Qrm s;
+        size_t len = 0;
+        while (len < env.size()) {
+            const auto r = envelope_runs(payload(rc), wc, o.rate, o.jitter, 0.3 + uc(rc), o.edge_ms, rc);
+            for (const auto &p : r) len += static_cast<size_t>(p.first);
+            s.key.runs.insert(s.key.runs.end(), r.begin(), r.end());
+        }
+        s.amp = amp * std::pow(10.0, o.cochannel_db / 20.0);
+        s.w = 2 * SKIM_PI * (chan_hz + foff + o.cochannel_hz) / o.rate;
+        qrm.push_back(std::move(s));
+    }
 
     std::string out;
     std::vector<float> iq(2 * 512), cbuf(2 * 4096);
     double ph = 0.0;
+    // --step: from step_s on, the target or the noise this much louder;
+    // --agc: a receiver AGC on the whole band, instant attack, exponential
+    // decay, holding the peak at agc_db over the noise rms; --gain: the
+    // whole input scaled after the ADC.
+    const size_t step_at = o.step_s >= 0 ? static_cast<size_t>(o.step_s * o.rate) : SIZE_MAX;
+    const double step_g = std::pow(10.0, o.step_db / 20.0);
+    const double agc_ref = (sigma > 0 ? sigma * std::sqrt(2.0) : 1.0) * std::pow(10.0, o.agc_db / 20.0);
+    const double agc_decay = o.agc_ms > 0 ? std::exp(-1.0 / (o.agc_ms * 1e-3 * o.rate)) : 0.0;
+    double agc_peak = 0.0;
+    const double out_g = std::pow(10.0, o.gain_db / 20.0);
+    // With any of them on, the band floor follows the noise's true level
+    // block by block, as an ideal floor tracker in the pipeline would.
+    const bool levels = o.gain_db != 0.0 || o.step_s >= 0 || o.agc_ms > 0;
+    double noise_g2 = 0.0;                     // Σ (the noise's gain)² over the block
     for (size_t at = 0; at < env.size(); at += 512) {
         const size_t n = std::min<size_t>(512, env.size() - at);
         for (size_t i = 0; i < n; i++) {
             const size_t k = at + i;
             cplx s;
             if (o.paths.empty()) {
-                s = std::polar(amp * env[k], ph);
+                s = std::polar(amp * env[k], xph.empty() ? ph : ph + xph[k]);
             } else {
                 for (size_t pi = 0; pi < o.paths.size(); pi++) {
                     if (k < delay[pi]) continue;
                     const size_t kd = k - delay[pi];
                     s += std::sqrt(o.paths[pi].power) * gain[pi][k] *
-                         std::polar(amp * env[kd], w0 * static_cast<double>(kd));
+                         std::polar(amp * env[kd], w0 * static_cast<double>(kd) + (xph.empty() ? 0.0 : xph[kd]));
                 }
             }
-            const double ns = k < pre_n ? pre_gain : 1.0;
+            if (k >= step_at && !o.step_noise) s *= step_g;
+            if (want_ref) {
+                riq[2 * i] = static_cast<float>(s.real() * out_g);
+                riq[2 * i + 1] = static_cast<float>(s.imag() * out_g);
+            }
+            for (Qrm &q : qrm) {
+                const float e = q.key.next(qw, qsum);
+                if (e > 0.0f) s += std::polar(q.amp * e, q.w * static_cast<double>(k));
+            }
+            const double ns = (k < pre_n ? pre_gain : 1.0) * (k >= step_at && o.step_noise ? step_g : 1.0);
             double re = s.real(), im = s.imag();
             if (bed.empty()) {
-                re += ns * g(rng);
-                im += ns * g(rng);
+                // Middleton Class A: m ~ Poisson(A) impulsive sources at once,
+                // variance (m/A + Γ)/(1 + Γ) of the Gaussian's, the same mean.
+                const double ca = o.classa_a > 0
+                    ? std::sqrt((classa(rng) / o.classa_a + o.classa_gamma) / (1.0 + o.classa_gamma)) : 1.0;
+                re += ns * ca * g(rng);
+                im += ns * ca * g(rng);
             } else {
                 re += bed[2 * (bed_at + k)];
                 im += bed[2 * (bed_at + k) + 1];
@@ -580,16 +1110,58 @@ Result run_over(const Options &o, const SkimDecodeBackend &backend, double wpm, 
                 im += imps[next_imp].second.imag();
                 next_imp++;
             }
-            iq[2 * i] = static_cast<float>(re);
-            iq[2 * i + 1] = static_cast<float>(im);
+            if (!impw.empty()) {
+                re += impw[k].real();
+                im += impw[k].imag();
+            }
+            if (o.agc_ms > 0) {
+                const double mag = std::hypot(re, im);
+                agc_peak = std::max(mag, agc_peak * agc_decay);
+                const double ag = agc_peak > agc_ref ? agc_ref / agc_peak : 1.0;
+                re *= ag;
+                im *= ag;
+                noise_g2 += ns * ns * ag * ag;
+            } else {
+                noise_g2 += ns * ns;
+            }
+            if (o.clip_db > 0) {
+                // ADC saturation: the complex magnitude limited, everything in it.
+                const double mag = std::hypot(re, im);
+                if (mag > clip) {
+                    re *= clip / mag;
+                    im *= clip / mag;
+                }
+            }
+            iq[2 * i] = static_cast<float>(re * out_g);
+            iq[2 * i + 1] = static_cast<float>(im * out_g);
             ph += w0;
         }
+        if (levels && floor0 > 0) {
+            dec->set_floor(floor0 * out_g * out_g * noise_g2 / static_cast<double>(n));
+        }
+        noise_g2 = 0.0;
         ch->push(iq.data(), static_cast<unsigned>(n));
-        const unsigned got = ch->read(o.channel, cbuf.data(), 4096);
+        const unsigned got = ch->read(o.channel, cbuf.data(), 4096, wch.data());
+        if (repair && got) dec->set_repair_weights(wch.data(), got);
+        if (chr) {
+            chr->push(riq.data(), static_cast<unsigned>(n));
+            const unsigned rgot = chr->read(o.channel, rbuf.data(), 4096);
+            if (rgot == got && got) dec->set_reference(rbuf.data(), got);
+        }
         SkimDecode d{};
-        if (got && dec->process(cbuf.data(), got, &d)) out += d.text;
+        if (got) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool any = dec->process(cbuf.data(), got, &d);
+            r.decode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (any) out += d.text;
+        }
     }
+    if (repair)
+        std::fprintf(stderr, "repair: seed %d gaps %ld rejected %ld narrow %ld repaired %.2f %% impulsive %.1f %% strong %.1f\n",
+                     seed, repair->gaps(), repair->rejected(), repair->narrow(),
+                     100.0 * repair->repaired() / std::max(1.0, repair->output()), 100.0 * repair->impulsive_frames(), repair->strong_bins());
     r.hyp = normalise(out);
+    r.audio_s = static_cast<double>(env.size()) / o.rate;
     if (o.noise_only_s > 0) {
         r.dist = static_cast<int>(std::count_if(r.hyp.begin(), r.hyp.end(), [](char c) { return c != ' '; }));
         return r;
@@ -701,6 +1273,7 @@ int main(int argc, char **argv) {
             const Result r = run_over(o, *be, o.wpm[0], o.offset[0], 0.0, s, bed);
             chars += r.dist;
             std::printf("%s noise %d %.0f s %d chars\n", o.cfg.c_str(), s, o.noise_only_s, r.dist);
+            if (o.time) std::fprintf(stderr, "time %s noise %d audio %.3f decode %.4f\n", o.cfg.c_str(), s, r.audio_s, r.decode_s);
             if (o.show) std::printf("   hyp: %s\n", r.hyp.c_str());
         }
         std::printf("%s noise total: %.0f characters per hour\n", o.cfg.c_str(),
@@ -715,6 +1288,9 @@ int main(int argc, char **argv) {
                     std::printf("%s %.0f %.1f %.1f %d %zu %d %zu %d\n", o.cfg.c_str(), wpm, off, snr, s,
                                 r.ref_len, r.dist, r.pay_len, r.pay_dist);
                     if (o.show) std::printf("   ref: %s\n   hyp: %s\n", r.ref.c_str(), r.hyp.c_str());
+                    if (o.time)
+                        std::fprintf(stderr, "time %s %.0f %.1f %d audio %.3f decode %.4f\n", o.cfg.c_str(), wpm, snr, s,
+                                     r.audio_s, r.decode_s);
                     std::fflush(stdout);
                 }
     return 0;

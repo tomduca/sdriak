@@ -20,11 +20,28 @@
 namespace net {
     // === Private functions ===
 
+    static SockHandle_t invalidSocket() {
+#ifdef _WIN32
+        return INVALID_SOCKET;
+#else
+        return -1;
+#endif
+    }
+
+    static bool validSocket(SockHandle_t sock) {
+#ifdef _WIN32
+        return sock != INVALID_SOCKET;
+#else
+        return sock >= 0;
+#endif
+    }
+
     void init() {
         detail::ensureInit();
     }
 
     void closeSocket(SockHandle_t sock) {
+        if (!validSocket(sock)) { return; }
 #ifdef _WIN32
         shutdown(sock, SD_BOTH);
         closesocket(sock);
@@ -107,6 +124,10 @@ namespace net {
 
     Socket::Socket(SockHandle_t sock, const Address* raddr) {
         this->sock = sock;
+#if !defined(_WIN32) && defined(SO_NOSIGPIPE)
+        const int enabled = 1;
+        setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
         if (raddr) {
             this->raddr = new Address(*raddr);
         }
@@ -118,22 +139,59 @@ namespace net {
     }
 
     void Socket::close() {
-        if (!open) { return; }
-        open = false;
-        closeSocket(sock);
+        // Every error path and the destructor funnels through here. Taking
+        // the handle exactly once prevents a concurrent recv/send failure and
+        // an external stop from closing a recycled native descriptor twice.
+        closeSocket(sock.exchange(invalidSocket()));
+    }
+
+    static void shutdownSocket(SockHandle_t sock) {
+        if (!validSocket(sock)) { return; }
+#ifdef _WIN32
+        ::shutdown(sock, SD_BOTH);
+#else
+        ::shutdown(sock, SHUT_RDWR);
+#endif
+    }
+
+    void Socket::shutdown() {
+        shutdownSocket(sock.load());
     }
 
     bool Socket::isOpen() {
-        return open;
+        return validSocket(sock.load());
     }
 
     SocketType Socket::type() {
         return raddr ? SOCKET_TYPE_UDP : SOCKET_TYPE_TCP;
     }
 
+    Address Socket::peerAddress() const {
+        if (raddr) { return *raddr; }
+        Address peer;
+        socklen_t length = sizeof(peer.addr);
+        if (getpeername(sock.load(), reinterpret_cast<sockaddr*>(&peer.addr), &length) != 0) {
+            throw std::runtime_error("Could not get the remote socket address");
+        }
+        return peer;
+    }
+
+    bool Socket::setNonblocking() {
+        const auto handle = sock.load();
+        return validSocket(handle) && net::setNonblocking(handle);
+    }
+
     int Socket::send(const uint8_t* data, size_t len, const Address* dest) {
-        // Send data
-        int err = sendto(sock, (const char*)data, len, 0, (sockaddr*)(dest ? &dest->addr : (raddr ? &raddr->addr : NULL)), sizeof(sockaddr_in));
+        SockHandle_t handle = sock.load();
+        if (!validSocket(handle)) { return -1; }
+
+        // Report a peer that closes during a command as a socket error.
+#ifdef MSG_NOSIGNAL
+        constexpr int flags = MSG_NOSIGNAL;
+#else
+        constexpr int flags = 0;
+#endif
+        int err = sendto(handle, (const char*)data, len, flags, (sockaddr*)(dest ? &dest->addr : (raddr ? &raddr->addr : NULL)), sizeof(sockaddr_in));
 
         // On error, close socket
         if (err <= 0 && !WOULD_BLOCK) {
@@ -149,6 +207,9 @@ namespace net {
     }
 
     int Socket::recv(uint8_t* data, size_t maxLen, bool forceLen, int timeout, Address* dest) {
+        SockHandle_t handle = sock.load();
+        if (!validSocket(handle)) { return -1; }
+
         // Create FD set
         fd_set set;
         FD_ZERO(&set);
@@ -159,7 +220,7 @@ namespace net {
             // Wait for data or error if 
             if (blocking) {
                 // Enable FD in set
-                FD_SET(sock, &set);
+                FD_SET(handle, &set);
 
                 // Set timeout
                 timeval tv;
@@ -167,14 +228,18 @@ namespace net {
                 tv.tv_usec = (timeout - tv.tv_sec*1000) * 1000;
 
                 // Wait for data
-                int err = select(sock+1, &set, NULL, &set, (timeout > 0) ? &tv : NULL);
+                int err = select((int)(handle + 1), &set, NULL, &set, (timeout > 0) ? &tv : NULL);
                 if (err <= 0) { return err; }
             }
 
             // Receive
             int addrLen = sizeof(sockaddr_in);
-            int err = ::recvfrom(sock, (char*)&data[read], maxLen - read, 0,(sockaddr*)(dest ? &dest->addr : NULL), (socklen_t*)(dest ? &addrLen : NULL));
-            if (err <= 0 && !WOULD_BLOCK) {
+            int err = ::recvfrom(handle, (char*)&data[read], maxLen - read, 0,(sockaddr*)(dest ? &dest->addr : NULL), (socklen_t*)(dest ? &addrLen : NULL));
+            // A zero-length TCP read is an orderly peer shutdown. errno is not
+            // set in that case, so a stale EWOULDBLOCK must not mask it: the
+            // socket would stay "open" and a select() loop would spin on EOF.
+            bool peerClosed = (err == 0 && type() == SOCKET_TYPE_TCP);
+            if (peerClosed || (err < 0 && !WOULD_BLOCK)) {
                 close();
                 return err;
             }
@@ -212,19 +277,25 @@ namespace net {
     }
 
     void Listener::stop() {
-        closeSocket(sock);
-        open = false;
+        closeSocket(sock.exchange(invalidSocket()));
+    }
+
+    void Listener::shutdown() {
+        shutdownSocket(sock.load());
     }
 
     bool Listener::listening() {
-        return open;
+        return validSocket(sock.load());
     }
 
     std::shared_ptr<Socket> Listener::accept(Address* dest, int timeout) {
+        SockHandle_t handle = sock.load();
+        if (!validSocket(handle)) { return NULL; }
+
         // Create FD set
         fd_set set;
         FD_ZERO(&set);
-        FD_SET(sock, &set);
+        FD_SET(handle, &set);
 
         // Define timeout
         timeval tv;
@@ -233,13 +304,13 @@ namespace net {
 
         // Wait for data or error
         if (timeout != NONBLOCKING) {
-            int err = select(sock+1, &set, NULL, &set, (timeout > 0) ? &tv : NULL);
+            int err = select((int)(handle + 1), &set, NULL, &set, (timeout > 0) ? &tv : NULL);
             if (err <= 0) { return NULL; }
         }
 
         // Accept
         int addrLen = sizeof(sockaddr_in);
-        SockHandle_t s = ::accept(sock, (sockaddr*)(dest ? &dest->addr : NULL), (socklen_t*)(dest ? &addrLen : NULL));
+        SockHandle_t s = ::accept(handle, (sockaddr*)(dest ? &dest->addr : NULL), (socklen_t*)(dest ? &addrLen : NULL));
         if ((int)s < 0) {
             if (!WOULD_BLOCK) { stop(); }
             return NULL;
@@ -270,7 +341,8 @@ namespace net {
         if (GetAdaptersAddresses(AF_INET, 0, NULL, addresses, &size) == ERROR_BUFFER_OVERFLOW) {
             addresses = (PIP_ADAPTER_ADDRESSES)realloc(addresses, size);
             if (GetAdaptersAddresses(AF_INET, 0, NULL, addresses, &size)) {
-                throw std::exception("Could not list network interfaces");
+                free(addresses);
+                throw std::runtime_error("Could not list network interfaces");
             }
         }
 
@@ -481,8 +553,18 @@ namespace net {
         }
 
         const auto started = std::chrono::steady_clock::now();
-        sockaddr_in resolved{};
-        detail::ResolveStatus resolveStatus = detail::resolveIPv4(host, port, timeout, resolved);
+        const auto address = resolveAddress(host, port, timeout);
+        const int remainingMS = detail::remainingTimeoutMs(started, timeout);
+        if (remainingMS <= 0) {
+            throw std::runtime_error("Connection timed out");
+        }
+        return connect(address, remainingMS);
+    }
+
+    Address resolveAddress(const std::string& host, int port, int timeout) {
+        init();
+        Address address;
+        const auto resolveStatus = detail::resolveIPv4(host, port, timeout, address.addr);
         if (resolveStatus == detail::ResolveStatus::TIMEOUT) {
             throw std::runtime_error("Host name resolution timed out");
         }
@@ -490,14 +572,7 @@ namespace net {
             throw std::runtime_error("Unknown host");
         }
 
-        int remainingMS = detail::remainingTimeoutMs(started, timeout);
-        if (remainingMS <= 0) {
-            throw std::runtime_error("Connection timed out");
-        }
-
-        Address address;
-        address.addr = resolved;
-        return connect(address, remainingMS);
+        return address;
     }
 
     std::shared_ptr<Socket> openudp(const Address& raddr, const Address& laddr, bool allowBroadcast) {
@@ -508,12 +583,8 @@ namespace net {
         SockHandle_t s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 
         // If the remote address is multicast, allow multicast connections
-        #ifdef _WIN32
-                const char enable = allowBroadcast;
-        #else
-                int enable = allowBroadcast;
-        #endif
-        if (setsockopt(s, SOL_SOCKET, SO_BROADCAST, &enable, sizeof(int)) < 0) {
+        const int enable = allowBroadcast;
+        if (setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&enable), sizeof(enable)) < 0) {
             closeSocket(s);
             throw std::runtime_error("Could not enable broadcast on socket");
             return NULL;

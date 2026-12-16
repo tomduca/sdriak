@@ -14,10 +14,18 @@
 namespace server {
     // inline (not static): the helpers below odr-use these from a header.
     inline constexpr uint32_t SERVER_PROTOCOL_MAGIC = 0x41494453; // "SDIA": SDRIAK
-    inline constexpr uint16_t SERVER_PROTOCOL_MAJOR = 1;
+    inline constexpr uint16_t SERVER_PROTOCOL_MAJOR = 2;
     inline constexpr uint16_t SERVER_PROTOCOL_MINOR = 0;
     inline constexpr uint32_t SERVER_PROTOCOL_CAP_HEARTBEAT = 1u << 0;
     inline constexpr uint32_t SERVER_PROTOCOL_CAP_AUTH = 1u << 1;
+    inline constexpr uint32_t SERVER_PROTOCOL_CAP_SOURCE_ERROR = 1u << 2;
+    inline constexpr uint32_t SERVER_PROTOCOL_CAP_MENU_INVALIDATION = 1u << 3;
+    // Both peers must advertise this bit. START carries a nonzero uint64_t
+    // playback ID, echoed in source errors that leave the connection open.
+    inline constexpr uint32_t SERVER_PROTOCOL_CAP_RECOVERABLE_SOURCE_ERROR = 1u << 4;
+    inline constexpr uint32_t SERVER_PROTOCOL_CAP_BOUNDED_STARTUP_INT = 1u << 5;
+    inline constexpr int SERVER_SOURCE_ERROR_MAX_BYTES = 512;
+    inline constexpr char SERVER_SOURCE_SELECTOR_ID[] = "##sdrpp_server_src_sel";
     inline constexpr int SERVER_PROTOCOL_FORK_ID_SIZE = 32;
     inline constexpr char SERVER_PROTOCOL_FORK_ID[] = "sdriak";
     inline constexpr int SERVER_AUTH_CHALLENGE_SIZE = 32;
@@ -51,6 +59,10 @@ namespace server {
         COMMAND_HELLO,
         // Payload: HMAC-SHA256(challenge) using the PBKDF2-derived auth key.
         COMMAND_AUTH_RESPONSE,
+        // Set a typed control by ID. The ACK contains a result message and the updated menu.
+        COMMAND_SET_STARTUP_CONTROL,
+        // Run a startup action by ID. The ACK has the same result and menu as a typed control edit.
+        COMMAND_RUN_STARTUP_ACTION,
 
         // Server to client
         COMMAND_SET_SAMPLERATE = 0x80,
@@ -63,7 +75,9 @@ namespace server {
         // same payload in COMMAND_ACK so the server can reclaim orphaned slots.
         COMMAND_HEARTBEAT,
         // Payload: SERVER_AUTH_CHALLENGE_SIZE random bytes.
-        COMMAND_AUTH_CHALLENGE
+        COMMAND_AUTH_CHALLENGE,
+        // Ask a capable client to refresh the menu after an asynchronous change.
+        COMMAND_UI_INVALIDATED
     };
 
     enum Error {
@@ -73,7 +87,11 @@ namespace server {
         ERROR_INVALID_ARGUMENT,
         ERROR_PROTOCOL_MISMATCH,
         ERROR_AUTH_REQUIRED,
-        ERROR_AUTH_FAILED
+        ERROR_AUTH_FAILED,
+        // A recoverable error carries the START playback ID after the code,
+        // followed by the diagnostic. Legacy errors carry only the optional
+        // diagnostic for peers with CAP_SOURCE_ERROR and end the connection.
+        ERROR_UPSTREAM_SOURCE_FAILED
     };
     
 #pragma pack(push, 1)

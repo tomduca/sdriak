@@ -1,4 +1,7 @@
 #include <gui/menus/source.h>
+#include <gui/menus/source_groups.h>
+#include <algorithm>
+#include <utility>
 #include <imgui.h>
 #include <gui/gui.h>
 #include <core.h>
@@ -8,12 +11,13 @@
 #include <utils/optionlist.h>
 #include <gui/dialogs/dialog_box.h>
 #include <gui/widgets/popup_dialog.h>
+#include <gui/remote/browser.h>
 
 namespace sourcemenu {
     int sourceId = 0;
     EventHandler<std::string> sourcesChangedHandler;
     EventHandler<std::string> sourceUnregisterHandler;
-    OptionList<std::string, std::string> sources;
+    std::vector<GroupedSource> sources;
     std::string selectedSource;
 
     int decimId = 0;
@@ -81,51 +85,51 @@ namespace sourcemenu {
         selectOffsetById(offsets.nameId(name));
     }
 
-    void refreshSources() {
-        // Get sources
-        auto sourceNames = sigpath::sourceManager.getSourceNames();
-
-        // Define source options
-        sources.clear();
-        for (auto name : sourceNames) {
-            sources.define(name, name, name);
+    std::vector<GroupedSource> groupedSources() {
+        auto names = sigpath::sourceManager.getSourceNames();
+        std::vector<GroupedSource> grouped;
+        grouped.reserve(names.size());
+        for (auto& name : names) {
+            const SourceManager::SourceInfo* info = sigpath::sourceManager.getSourceInfo(name);
+            const auto sourceInterface = info ? info->sourceInterface : SourceManager::SourceInterface::LocalDevice;
+            grouped.push_back({ std::move(name), groupOf(sourceInterface) });
         }
+        // getSourceNames() is already alphabetical; keep that within each group.
+        std::stable_partition(grouped.begin(), grouped.end(), [](const GroupedSource& source) {
+            return source.group == SourceGroup::Local;
+        });
+        return grouped;
     }
 
     void selectSource(std::string name) {
-        // If there is no source, give up
         if (sources.empty()) {
             sourceId = 0;
             selectedSource.clear();
             return;
         }
 
-        // If a source with the given name doesn't exist, select the first source instead
-        if (!sources.valueExists(name)) {
-            selectSource(sources.value(0));
-            return;
-        }
+        auto source = std::find_if(sources.begin(), sources.end(), [&name](const GroupedSource& entry) {
+            return entry.name == name;
+        });
+        if (source == sources.end()) { source = sources.begin(); }
+        sourceId = static_cast<int>(source - sources.begin());
+        selectedSource = source->name;
+        sigpath::sourceManager.selectSource(selectedSource);
+    }
 
-        // Update the GUI variables
-        sourceId = sources.valueId(name);
-        selectedSource = name;
-
-        // Select the source module
-        sigpath::sourceManager.selectSource(name);
+    const std::string& selectedSourceName() {
+        return selectedSource;
     }
 
     void onSourcesChanged(std::string name, void* ctx) {
-        // Update the source list
-        refreshSources();
-
-        // Reselect the current source
+        sources = groupedSources();
         selectSource(selectedSource);
     }
 
     void onSourceUnregister(std::string name, void* ctx) {
         if (name != selectedSource) { return; }
 
-        // TODO: Stop everything
+        gui::mainWindow.setPlayState(false);
     }
 
     void reloadOffsets() {
@@ -185,7 +189,7 @@ namespace sourcemenu {
         }
 
         // Select the source module
-        refreshSources();
+        sources = groupedSources();
         selectSource(selectedSource);
 
         // Update frontend settings
@@ -258,24 +262,69 @@ namespace sourcemenu {
         }
     }
 
+    static void drawSourceGroup(int first, int end, int& nextSourceId) {
+        if (first == end) { return; }
+        ImGui::SeparatorText(groupLabel(sources[first].group));
+
+        ImGuiListClipper clipper;
+        clipper.Begin(end - first);
+        if (sourceId >= first && sourceId < end) {
+            clipper.IncludeItemByIndex(sourceId - first);
+        }
+        while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+                const int id = first + row;
+                const bool selected = (id == sourceId);
+                if (ImGui::Selectable(sources[id].name.c_str(), selected) && !selected) {
+                    nextSourceId = id;
+                }
+                if (selected) { ImGui::SetItemDefaultFocus(); }
+            }
+        }
+    }
+
     void draw(void* ctx) {
         float itemWidth = ImGui::GetContentRegionAvail().x;
         float lineHeight = ImGui::GetTextLineHeightWithSpacing();
         float spacing = lineHeight - ImGui::GetTextLineHeight();
-        bool running = gui::mainWindow.sdrIsRunning();
+        bool running = gui::mainWindow.playbackRequested();
 
         if (running) { style::beginDisabled(); }
 
         ImGui::SetNextItemWidth(itemWidth);
-        if (ImGui::Combo("##source", &sourceId, sources.txt)) {
-            std::string newSource = sources.value(sourceId);
-            selectSource(newSource);
-            core::configManager.edit().set("source", newSource);
+        if (ImGui::BeginCombo("##source", selectedSource.c_str())) {
+            const auto network = std::partition_point(sources.begin(), sources.end(), [](const GroupedSource& source) {
+                return source.group == SourceGroup::Local;
+            });
+            const int firstNetwork = static_cast<int>(network - sources.begin());
+            int nextSourceId = -1;
+            drawSourceGroup(0, firstNetwork, nextSourceId);
+            drawSourceGroup(firstNetwork, static_cast<int>(sources.size()), nextSourceId);
+            ImGui::EndCombo();
+
+            if (nextSourceId >= 0) {
+                const std::string newSource = sources[nextSourceId].name;
+                selectSource(newSource);
+                core::configManager.edit().set("source", newSource);
+            }
         }
 
         if (running) { style::endDisabled(); }
 
+        // Every networked source's receivers on one map; Connect stops the
+        // radio itself, so this stays enabled while playing.
+        if (ImGui::Button("Browse remote receivers...##_sdrpp_remote_browser", ImVec2(itemWidth, 0))) {
+            remote::openBrowser();
+        }
+
         sigpath::sourceManager.showSelectedMenu();
+
+        const std::string& spectrumNotice = gui::mainWindow.spectrumFallbackNotice();
+        if (!spectrumNotice.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.2f, 1.0f));
+            ImGui::TextWrapped("%s", spectrumNotice.c_str());
+            ImGui::PopStyleColor();
+        }
 
         if (ImGui::Checkbox("IQ Correction##_sdrpp_iq_corr", &iqCorrection)) {
             sigpath::iqFrontEnd.setDCBlocking(iqCorrection);

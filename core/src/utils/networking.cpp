@@ -9,6 +9,7 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #endif
 
 namespace net {
@@ -20,17 +21,39 @@ namespace net {
 #endif
     }
 
+    // Wakes threads blocked in recv()/send()/accept() on sock without
+    // releasing the descriptor. On Linux shutdown() does that; Winsock's
+    // shutdown() leaves a blocked recv()/accept() waiting, so the socket's
+    // pending I/O is also cancelled (the call fails with WSAEINTR).
+    static void shutdownSocket(Socket sock) {
+#ifdef _WIN32
+        ::shutdown(sock, SD_BOTH);
+        CancelIoEx(reinterpret_cast<HANDLE>(sock), nullptr);
+#else
+        ::shutdown(sock, SHUT_RDWR);
+#endif
+    }
+
     ConnClass::ConnClass(Socket sock, struct sockaddr_in raddr, bool udp) {
         _sock = sock;
         _udp = udp;
         remoteAddr = raddr;
         connectionOpen = true;
-        readWorkerThread = std::thread(&ConnClass::readWorker, this);
-        writeWorkerThread = std::thread(&ConnClass::writeWorker, this);
     }
 
     ConnClass::~ConnClass() {
         ConnClass::close();
+
+        // Only the owner destroys a connection, and nobody else can still be
+        // inside read()/write() on it then, so this is the one safe point to
+        // release the descriptor. A close() from another thread only shuts it
+        // down; releasing it there could let a concurrent recv()/send() hit a
+        // descriptor number already reused by an unrelated open.
+        std::lock_guard lck(closeMtx);
+        if (!socketReleased) {
+            socketReleased = true;
+            closeSocket(_sock);
+        }
     }
 
     void ConnClass::close() {
@@ -46,19 +69,17 @@ namespace net {
         readQueueCnd.notify_all();
         writeQueueCnd.notify_all();
 
-        // Close the descriptor exactly once, even if the peer already
-        // disconnected (which clears connectionOpen before we get here).
-        if (!socketClosed) {
-            socketClosed = true;
-#ifndef _WIN32
-            ::shutdown(_sock, SHUT_RDWR);
-#endif
-            closeSocket(_sock);
+        // Wake any thread blocked in recv()/send() on this connection, even
+        // if the peer already disconnected (which clears connectionOpen before
+        // we get here). The descriptor itself is released by the destructor.
+        if (!socketShutdown) {
+            socketShutdown = true;
+            shutdownSocket(_sock);
         }
 
         // Wait for the theads to terminate
-        if (readWorkerThread.joinable()) { readWorkerThread.join(); }
-        if (writeWorkerThread.joinable()) { writeWorkerThread.join(); }
+        if (readWorkerThread.joinable() && readWorkerThread.get_id() != std::this_thread::get_id()) { readWorkerThread.join(); }
+        if (writeWorkerThread.joinable() && writeWorkerThread.get_id() != std::this_thread::get_id()) { writeWorkerThread.join(); }
 
         {
             std::lock_guard lck(connectionOpenMtx);
@@ -138,7 +159,7 @@ namespace net {
 
         int beenWritten = 0;
         while (beenWritten < count) {
-            ret = send(_sock, (char*)buf, count, 0);
+            ret = send(_sock, (char*)&buf[beenWritten], count - beenWritten, 0);
             if (ret <= 0) {
                 {
                     std::lock_guard lck(connectionOpenMtx);
@@ -153,6 +174,43 @@ namespace net {
         return true;
     }
 
+    bool ConnClass::setLivenessChecks(int idleSec, int intervalSec, int probes, int userTimeoutMs) {
+        if (_udp) { return false; }
+#ifdef _WIN32
+        DWORD on = 1;
+        if (setsockopt(_sock, SOL_SOCKET, SO_KEEPALIVE, (const char*)&on, sizeof(on)) != 0) { return false; }
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+        DWORD idle = idleSec, interval = intervalSec, count = probes;
+        setsockopt(_sock, IPPROTO_TCP, TCP_KEEPIDLE, (const char*)&idle, sizeof(idle));
+        setsockopt(_sock, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&interval, sizeof(interval));
+        setsockopt(_sock, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&count, sizeof(count));
+#endif
+        (void)userTimeoutMs;
+#else
+        int on = 1;
+        if (setsockopt(_sock, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) != 0) { return false; }
+#if defined(TCP_KEEPIDLE)
+        setsockopt(_sock, IPPROTO_TCP, TCP_KEEPIDLE, &idleSec, sizeof(idleSec));
+#elif defined(TCP_KEEPALIVE)
+        // macOS names the idle time TCP_KEEPALIVE.
+        setsockopt(_sock, IPPROTO_TCP, TCP_KEEPALIVE, &idleSec, sizeof(idleSec));
+#endif
+#ifdef TCP_KEEPINTVL
+        setsockopt(_sock, IPPROTO_TCP, TCP_KEEPINTVL, &intervalSec, sizeof(intervalSec));
+#endif
+#ifdef TCP_KEEPCNT
+        setsockopt(_sock, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+#endif
+#ifdef TCP_USER_TIMEOUT
+        unsigned int timeout = (unsigned int)userTimeoutMs;
+        setsockopt(_sock, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout, sizeof(timeout));
+#else
+        (void)userTimeoutMs;
+#endif
+#endif
+        return true;
+    }
+
     void ConnClass::readAsync(int count, uint8_t* buf, void (*handler)(int count, uint8_t* buf, void* ctx), void* ctx, bool enforceSize) {
         if (!connectionOpen) { return; }
         // Create entry
@@ -163,10 +221,16 @@ namespace net {
         entry.ctx = ctx;
         entry.enforceSize = enforceSize;
 
-        // Add entry to queue
+        // Add entry to queue and create the worker only if this connection
+        // actually uses asynchronous reads. Write-only users otherwise paid
+        // for two idle threads per connection.
         {
             std::lock_guard lck(readQueueMtx);
+            if (stopWorkers || !connectionOpen) { return; }
             readQueue.push_back(entry);
+            if (!readWorkerThread.joinable()) {
+                readWorkerThread = std::thread(&ConnClass::readWorker, this);
+            }
         }
 
         // Notify read worker
@@ -183,7 +247,11 @@ namespace net {
         // Add entry to queue
         {
             std::lock_guard lck(writeQueueMtx);
+            if (stopWorkers || !connectionOpen) { return; }
             writeQueue.push_back(entry);
+            if (!writeWorkerThread.joinable()) {
+                writeWorkerThread = std::thread(&ConnClass::writeWorker, this);
+            }
         }
 
         // Notify write worker
@@ -296,18 +364,25 @@ namespace net {
         }
         acceptQueueCnd.notify_all();
 
-        // Close the descriptor exactly once; listening may already be false
-        // if accept() failed, but the socket still has to be released.
-        if (!socketClosed) {
-            socketClosed = true;
-#ifndef _WIN32
-            ::shutdown(sock, SHUT_RDWR);
-#endif
-            closeSocket(sock);
+        // Wake the accept worker first and release the descriptor only once
+        // it has left accept(), so it can never accept on a reused number.
+        // listening may already be false if accept() failed; the socket still
+        // has to be released.
+        if (!socketShutdown) {
+            socketShutdown = true;
+            shutdownSocket(sock);
         }
 
-        if (acceptWorkerThread.joinable()) { acceptWorkerThread.join(); }
+        // A handler running on the worker may close its own listener; that
+        // thread cannot be joined from itself, and the destructor, running on
+        // another thread, joins it and releases the descriptor.
+        bool onWorker = acceptWorkerThread.get_id() == std::this_thread::get_id();
+        if (acceptWorkerThread.joinable() && !onWorker) { acceptWorkerThread.join(); }
 
+        if (!onWorker && !socketReleased) {
+            socketReleased = true;
+            closeSocket(sock);
+        }
 
         listening = false;
     }

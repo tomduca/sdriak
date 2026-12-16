@@ -126,6 +126,32 @@ struct CwFrontEndConfig {
     // and QSB handling stays where it was earned; the new statistic serves
     // the stations v2 loses (L of R 26-34 % under 10 dB).
     double weak_db = 8.0;              // SKIM_V3_WEAK_DB: weak view below, SNR500
+    // SKIM_V3_TRACK=<B>[,<eps>,<kappa>[,<adapt>]]: the fading tracker
+    // (FADING_TRACKER.md K2, CwGainTracker) with Doppler spread B Hz and the
+    // impulse term eps, kappa, learned from the channel from those values
+    // when adapt is 1 (off: on a strong clean station it learns the marks'
+    // onsets as impulses, FADING_TRACKER.md §8). On, there is one view: the weak view's machinery on the
+    // tracker's evidence. 0: off; 1 Hz is the best fixed spread on the bench
+    // (FADING_TRACKER.md §8).
+    double track_hz = 0.0;             // SKIM_V3_TRACK: B; 0 = no tracker
+    double track_eps = 0.05;
+    double track_kappa = 30.0;
+    bool   track_adapt = false;
+    // SKIM_V3_SPREAD=1: with the tracker, its spread measured on the station
+    // (CwSpreadEstimator, FADING_TRACKER.md K3) instead of fixed at B.
+    bool   track_measure = false;
+    // The matched filter (CwMatchedFilter): SKIM_V3_LP_HZ the low-pass ahead
+    // of the coherent sum (60), SKIM_V3_SUM_DITS its length in dits (½),
+    // SKIM_V3_SUM_MAX its cap in frames (10); 0 keeps the default.
+    double lowpass_hz = 0.0;
+    double sum_dits = 0.0;
+    unsigned max_sum = 0;
+    double track_narrow_hz = 0.0;      // SKIM_V3_TRACK_NARROW: B on a weak signal (0: B)
+    // SKIM_V3_TRACK_RATIO: the score's noise is at least the predicted mark
+    // power over this (30 dB): without it a strong station's score crosses
+    // zero on the matched filter's ramps and its dits fuse (FADING_TRACKER.md
+    // §8); tighter, it reads deep fades as noise. 0: none.
+    double track_ratio = 1000.0;
 };
 
 // --- v3: the decoder in the weak view -------------------------------------------
@@ -154,6 +180,25 @@ struct CwCallReaderConfig {
     double min_margin = 3.0;           // SKIM_V3_KWS_SEP: … and beat the runner-up
                                        // by this much
     bool   debug = false;              // SKIM_V3_KWS_DEBUG
+    // The precision rules (upstream v3.1, ok1hra/skimmer-for-linux c4048b3 +
+    // c61ffe6): live 2026-11-15..17, 40 of 64 bust pairs and most of the
+    // calls nobody else confirmed came from the reader, every one a
+    // MASTER.SCP call — a cut head of an unknown true call (SM5D for
+    // SM5DAJ) or a short call fitted into noise (E2E, G4G). "0" turns
+    // RIVAL or TWO off, which is upstream's v0.8.0 v3.
+    bool   rival = true;               // SKIM_V3_KR_RIVAL: the window's own call-
+                                       // shaped text (tokens and 2-3 torn joins,
+                                       // known to MASTER.SCP or not) competes with
+                                       // the winner and must lose by the margin
+    bool   two = true;                 // SKIM_V3_KR_TWO: a call the text does not
+                                       // support (near a fragment only, or the hit
+                                       // memory only) and a short one (≤ 4) the
+                                       // text did not read exactly need two reads
+                                       // in separate windows; a memory-only fit is
+                                       // no read
+    bool   cqx = false;                // SKIM_V3_KR_CQX=1: a CQ found in the audio
+                                       // alone goes only with a call the text read
+                                       // exactly (upstream: built, not measured)
 };
 
 // --- v3 only (docs/CW-V3.md) -----------------------------------------------------

@@ -6,8 +6,14 @@
 #include <string>
 #include <utils/event.h>
 #include <mutex>
+#include <atomic>
+#include <chrono>
+#include <functional>
 #include <gui/tuner.h>
 #include <gui/waterfall_autorange.h>
+#include <signal_path/server_zoom.h>
+
+class SpectrumProvider;
 
 #define WINDOW_FLAGS ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoBackground
 
@@ -15,7 +21,18 @@ class MainWindow {
 public:
     void init();
     void draw();
+    // App loop, at the end of every pass. Runs the selected source's tick
+    // (worker results, deadlines, reconnects) when the pass drew no frame;
+    // draw() runs it after reconciling VFO moves. The tick must not call
+    // ImGui or GL, since Android runs it without a window.
+    void serviceSourcesWithoutFrame();
     void setViewBandwidthSlider(float bandwidth);
+    // Move every VFO that sticks out of the waterfall span back inside it.
+    void clampVFOsToSpan();
+    // core::setDisplaySpan(): the span the source's server now shows.
+    void displaySpanConfirmed(double spanHz);
+    // Why the source's server waterfall fell back to the local FFT, or "".
+    const std::string& spectrumFallbackNotice() const { return spectrumNotice; }
     bool sdrIsRunning();
     void setFirstMenuRender();
     void onContentScaleChanged(float oldScale);
@@ -27,6 +44,15 @@ public:
     void setVFO(double freq);
 
     void setPlayState(bool _playing);
+    // Called on the UI thread by sources that start asynchronously. Defer
+    // during startHandler, then confirm or fail the still-current request.
+    void deferPlaybackStart();
+    void confirmPlaybackStarted();
+    void reportPlaybackFailure(std::string reason);
+    void clearPlaybackFailure();
+    bool playbackRequested() const;
+    // Runs inline on the UI thread. Workers can post directly to gui::uiDispatcher().
+    void runOnUiThread(std::function<void()> action);
     bool isPlaying();
 
     // Android Back: dismiss the topmost UI layer (popup/modal, then the
@@ -50,6 +76,21 @@ public:
 
 private:
     static void vfoAddedHandler(VFOManager::VFO* vfo, void* ctx);
+    // Set when draw() ran the source tick in the current loop pass.
+    bool sourcesTicked = false;
+    // UI tick: follow the provider's zoom ladder and send wheel steps.
+    void serverZoomTick();
+    // UI tick: fall back to the local FFT when the provider is unavailable,
+    // and switch waterfall levels when the provider changes.
+    void spectrumProviderTick();
+    // Waterfall levels per provider: config waterfallLevels[<name>|"local"].
+    void loadLevels(const std::string& key, const SpectrumProvider* provider);
+    void persistLevels();
+
+    std::string levelsKey;
+    std::string spectrumNotice;
+
+    ServerZoom serverZoom;
 
     // Right-hand strip of the main window: Zoom / Range / Ref sliders and the
     // auto-range button. Drawn from draw(), into the third window column.
@@ -68,7 +109,7 @@ private:
     WaterfallAutoRange autoRange;
     float bw = 8000000;
     float wheelAccum = 0.0f;
-    bool playing = false;
+    std::atomic<bool> playing{false};
     bool showCredits = false;
     std::string audioStreamName = "";
     std::string sourceName = "";
@@ -95,4 +136,7 @@ private:
     bool autostart = false;
 
     EventHandler<VFOManager::VFO*> vfoCreatedHandler;
+    bool playbackPending = false;
+    std::string playbackFailure;
+    std::chrono::steady_clock::time_point playbackFailureUntil;
 };

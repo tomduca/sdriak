@@ -4,10 +4,61 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <functional>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace dsp::buffer {
+    // Input-sample counter and stream-position markers shared by the two
+    // paths of a PrebufferedLink. Exactly one path counts and fires at a
+    // time: the Prebuffer when routed through it, the bypass link otherwise.
+    class StreamPosition {
+    public:
+        // Total input samples accepted so far.
+        uint64_t samplesIn() const { return m_samplesIn.load(std::memory_order_acquire); }
+        void addInput(size_t count) { m_samplesIn.fetch_add(count, std::memory_order_acq_rel); }
+        void clearMarkers() {
+            std::lock_guard lck(m_mtx);
+            m_markers.clear();
+            m_pending.store(0, std::memory_order_release);
+        }
+
+        // Any thread. cb runs on the output thread before the block that
+        // holds input sample `inputIndex` is published, or with the next
+        // published block when that sample was dropped.
+        void schedule(uint64_t inputIndex, std::function<void()> cb) {
+            std::lock_guard lck(m_mtx);
+            m_markers.emplace_back(inputIndex, std::move(cb));
+            m_pending.store(m_markers.size(), std::memory_order_release);
+        }
+
+        // Output thread: run every marker whose index is below endIndex,
+        // in index order, outside the lock.
+        void fireBefore(uint64_t endIndex) {
+            if (m_pending.load(std::memory_order_acquire) == 0) { return; }
+            std::vector<std::pair<uint64_t, std::function<void()>>> due;
+            {
+                std::lock_guard lck(m_mtx);
+                auto split = std::stable_partition(m_markers.begin(), m_markers.end(),
+                    [endIndex](const auto& m) { return m.first >= endIndex; });
+                due.assign(std::make_move_iterator(split), std::make_move_iterator(m_markers.end()));
+                m_markers.erase(split, m_markers.end());
+                m_pending.store(m_markers.size(), std::memory_order_release);
+            }
+            std::stable_sort(due.begin(), due.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (auto& m : due) { m.second(); }
+        }
+
+    private:
+        std::atomic<uint64_t> m_samplesIn{0};
+        std::atomic<size_t> m_pending{0};
+        std::mutex m_mtx;
+        std::vector<std::pair<uint64_t, std::function<void()>>> m_markers;
+    };
+
     template <class T>
     class Prebuffer : public block {
         using base_type = block;
@@ -15,12 +66,14 @@ namespace dsp::buffer {
 
     public:
         Prebuffer() = default;
+        explicit Prebuffer(int ownCapacity) : out(ownCapacity) {}
         Prebuffer(stream<T>* in) { init(in); }
 
-        void init(stream<T>* in) {
+        void init(stream<T>* in, stream<T>* destination = nullptr) {
             input = in;
+            output = destination ? destination : &out;
             registerInput(input);
-            registerOutput(&out);
+            registerOutput(output);
             _block_init = true;
         }
 
@@ -43,11 +96,40 @@ namespace dsp::buffer {
             clearLocked();
         }
 
+        double getSampleRate() {
+            std::lock_guard lck(bufferMtx);
+            return sampleRate;
+        }
+
         int getPercentFull() {
             std::lock_guard lck(bufferMtx);
             size_t target = targetSamplesLocked();
             if (target == 0) { return 100; }
             return (int)std::min<size_t>(100, (bufferedSamples * 100) / target);
+        }
+
+        // Count input and fire markers through `pos` (nullptr: neither).
+        // Set before start().
+        void setPosition(StreamPosition* pos) {
+            std::lock_guard lck(bufferMtx);
+            position = pos;
+        }
+
+        size_t getBufferedSamples() {
+            std::lock_guard lck(bufferMtx);
+            return bufferedSamples;
+        }
+
+        // Seconds from now until input sample `inputIndex` is published,
+        // negative when it already left. Includes the wait for priming.
+        double secondsUntilOutput(uint64_t inputIndex) {
+            std::lock_guard lck(bufferMtx);
+            if (!position) { return 0.0; }
+            double outIndex = (double)(position->samplesIn() - bufferedSamples);
+            double delay = (double)inputIndex - outIndex;
+            size_t target = targetSamplesLocked();
+            if (!primed && target > bufferedSamples) { delay += (double)(target - bufferedSamples); }
+            return delay / sampleRate;
         }
 
         int run() override {
@@ -76,12 +158,16 @@ namespace dsp::buffer {
 
                 if (target == 0) {
                     int count = 0;
+                    uint64_t endIndex = 0;
                     {
                         std::lock_guard lck(bufferMtx);
-                        count = (int)popLocked(out.writeBuf, std::min(bufferedSamples, (size_t)out.capacity()));
+                        endIndex = outputIndexLocked();
+                        count = (int)popLocked(output->writeBuf, std::min(bufferedSamples, (size_t)output->capacity()));
+                        endIndex += count;
                     }
                     if (count > 0) {
-                        if (!out.swap(count)) { return -1; }
+                        if (position) { position->fireBefore(endIndex); }
+                        if (!output->swap(count)) { return -1; }
                         continue;
                     }
                     if (waitForProducer(std::chrono::milliseconds(TICK_MS)) < 0) { return -1; }
@@ -95,15 +181,18 @@ namespace dsp::buffer {
 
                 auto now = Clock::now();
                 if (now < nextTick) {
-                    if (waitForProducer(std::chrono::duration_cast<std::chrono::milliseconds>(nextTick - now)) < 0) { return -1; }
+                    if (waitForProducer(std::chrono::ceil<std::chrono::milliseconds>(nextTick - now)) < 0) { return -1; }
                     continue;
                 }
 
                 int count = 0;
+                uint64_t endIndex = 0;
                 double sampleRateSnapshot = 1.0;
                 {
                     std::lock_guard lck(bufferMtx);
-                    count = (int)popLocked(out.writeBuf, std::min({ bufferedSamples, slice, (size_t)out.capacity() }));
+                    endIndex = outputIndexLocked();
+                    count = (int)popLocked(output->writeBuf, std::min({ bufferedSamples, slice, (size_t)output->capacity() }));
+                    endIndex += count;
                     sampleRateSnapshot = sampleRate;
                     if (bufferedSamples < slice) { primed = false; }
                 }
@@ -112,7 +201,8 @@ namespace dsp::buffer {
                 }
 
                 nextTick += sliceDuration(count, sampleRateSnapshot);
-                if (!out.swap(count)) { return -1; }
+                if (position) { position->fireBefore(endIndex); }
+                if (!output->swap(count)) { return -1; }
             }
 
             return -1;
@@ -149,6 +239,12 @@ namespace dsp::buffer {
 
         static std::chrono::steady_clock::duration sliceDuration(size_t samples, double sampleRate) {
             return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(samples / sampleRate));
+        }
+
+        // Input index of the oldest buffered sample: the buffer always holds
+        // the newest contiguous input, so it is the total minus the backlog.
+        uint64_t outputIndexLocked() const {
+            return position ? position->samplesIn() - bufferedSamples : 0;
         }
 
         size_t targetSamplesLocked() const {
@@ -218,6 +314,7 @@ namespace dsp::buffer {
 
         void pushLocked(const T* data, size_t count) {
             if (count == 0) { return; }
+            if (position) { position->addInput(count); }
 
             size_t maxBuffered = maxBufferedSamplesLocked();
             if (count > maxBuffered) {
@@ -263,6 +360,8 @@ namespace dsp::buffer {
         static constexpr int MAX_SLACK_MS = 100;
 
         stream<T>* input = nullptr;
+        stream<T>* output = nullptr;
+        StreamPosition* position = nullptr;
         int prebufferMsec = 100;
         double sampleRate = 1000000.0;
         std::atomic<bool> stopRequested{false};
@@ -284,14 +383,71 @@ namespace dsp::buffer {
     // and the SDRIAK server client's pushedStateMtx). If `in` has a manual
     // writer that can sit blocked in swap(), the caller is responsible for
     // releasing it around a live mode switch (see the KiwiSDR source).
+    // The bypass path counts and marks the samples it forwards.
+    template <class T>
+    class PositionLink : public routing::StreamLink<T> {
+        using base_type = routing::StreamLink<T>;
+    public:
+        void setPosition(StreamPosition* pos) { m_position = pos; }
+
+        int run() override {
+            int count = base_type::_in->read();
+            if (count < 0) { return -1; }
+
+            for (int offset = 0; offset < count;) {
+                const int n = std::min(count - offset, base_type::_out->capacity());
+                memcpy(base_type::_out->writeBuf, base_type::_in->readBuf + offset, n * sizeof(T));
+                m_position->addInput((size_t)n);
+                m_position->fireBefore(m_position->samplesIn());
+                if (!base_type::_out->swap(n)) { base_type::_in->flush(); return -1; }
+                offset += n;
+            }
+            base_type::_in->flush();
+            return count;
+        }
+
+    private:
+        StreamPosition* m_position = nullptr;
+    };
+
     template <class T>
     class PrebufferedLink {
     public:
         void init(stream<T>* in, stream<T>* out) {
             input = in;
-            prebuffer.init(in);
+            prebuffer.init(in, out);
+            prebuffer.setPosition(&position);
             link.init(in, out);
+            link.setPosition(&position);
         }
+
+        // Total input samples accepted so far, in either mode.
+        uint64_t samplesIn() const { return position.samplesIn(); }
+
+        // Any thread. Fire cb on the link's output thread right before the
+        // output block that contains input sample `inputIndex` is
+        // published. Works in prebuffer and bypass mode; a marker whose
+        // sample the prebuffer dropped fires with the next published block.
+        void scheduleMarker(uint64_t inputIndex, std::function<void()> cb) {
+            position.schedule(inputIndex, std::move(cb));
+        }
+
+        // Expected steady_clock time at which input sample `inputIndex`
+        // leaves the link (in the past when it already left).
+        std::chrono::steady_clock::time_point playoutTime(uint64_t inputIndex) {
+            double seconds;
+            if (prebufferActive) {
+                seconds = prebuffer.secondsUntilOutput(inputIndex);
+            }
+            else {
+                seconds = ((double)inputIndex - (double)position.samplesIn()) / prebuffer.getSampleRate();
+            }
+            return std::chrono::steady_clock::now()
+                + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
+        }
+
+        // Samples held in the prebuffer; 0 in bypass mode.
+        size_t bufferedSamples() { return prebufferActive ? prebuffer.getBufferedSamples() : 0; }
 
         void setSampleRate(double sr) { prebuffer.setSampleRate(sr); }
 
@@ -309,7 +465,7 @@ namespace dsp::buffer {
             prebuffer.setPrebufferMsec(msec);
             if (msec > 0) {
                 if (!prebufferActive) {
-                    link.setInput(&prebuffer.out);
+                    link.stop();
                     prebufferActive = true;
                 }
                 if (resetBuffer) { prebuffer.clear(); }
@@ -318,8 +474,8 @@ namespace dsp::buffer {
             }
             if (prebufferActive) {
                 prebuffer.stop();
-                link.setInput(input);
                 prebufferActive = false;
+                if (chainLive) { link.start(); }
             }
         }
 
@@ -327,7 +483,7 @@ namespace dsp::buffer {
         // through it). Both are idempotent, like the blocks they wrap.
         void start() {
             if (prebufferActive) { prebuffer.start(); }
-            link.start();
+            else { link.start(); }
         }
 
         void stop() {
@@ -335,10 +491,23 @@ namespace dsp::buffer {
             prebuffer.stop();
         }
 
+        // Stopped, with the writer idle: discard a block the writer handed
+        // over that the link never read. Such a block survives stop() and
+        // would be read and counted after the next start(), shifting the
+        // input index of everything a new session pushes by its size. Call
+        // before taking samplesIn() as a session's base.
+        void discardUnreadInput() {
+            input->flush();
+            position.clearMarkers();
+        }
+
     private:
         stream<T>* input = nullptr;
-        Prebuffer<T> prebuffer;
-        routing::StreamLink<T> link;
-        bool prebufferActive = false;
+        StreamPosition position;
+        Prebuffer<T> prebuffer{1};
+        PositionLink<T> link;
+        // Read by playoutTime() and bufferedSamples() on the producer's
+        // thread while the owner switches modes.
+        std::atomic<bool> prebufferActive{false};
     };
 }

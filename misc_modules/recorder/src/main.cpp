@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <atomic>
 #include <imgui.h>
 #include <module.h>
 #include <dsp/types.h>
@@ -18,7 +20,9 @@
 #include <gui/style.h>
 #include <gui/widgets/volume_meter.h>
 #include <regex>
+#include <fmt/format.h>
 #include <gui/widgets/folder_select.h>
+#include <gui/widgets/narrow_iq_notice.h>
 #include <recorder_interface.h>
 #include <core.h>
 #include <utils/optionlist.h>
@@ -97,7 +101,7 @@ public:
                 if (_nameTemplate.length() > sizeof(nameTemplate)-1) {
                     _nameTemplate = _nameTemplate.substr(0, sizeof(nameTemplate)-1);
                 }
-                strcpy(nameTemplate, _nameTemplate.c_str());
+                std::snprintf(nameTemplate, sizeof(nameTemplate), "%s", _nameTemplate.c_str());
             }
         }
         if (!recPath.empty()) { folderSelect.setPath(recPath); }
@@ -254,9 +258,13 @@ public:
 private:
     static void menuHandler(void* ctx) {
         RecorderModule* _this = (RecorderModule*)ctx;
+        // Read once: the disabled scopes below are opened and closed on it, and
+        // each pair must agree even if recording starts or stops during the
+        // frame (the #1437 pattern).
+        const bool recording = _this->recording;
 
         // Recording mode
-        if (_this->recording) { style::beginDisabled(); }
+        if (recording) { style::beginDisabled(); }
         ImGui::BeginGroup();
         ImGui::Columns(2, CONCAT("RecorderModeColumns##_", _this->name), false);
         if (ImGui::RadioButton(CONCAT("Baseband##_recorder_mode_", _this->name), _this->recMode == RECORDER_MODE_BASEBAND)) {
@@ -270,6 +278,7 @@ private:
         }
         ImGui::Columns(1, CONCAT("EndRecorderModeColumns##_", _this->name), false);
         ImGui::EndGroup();
+        if (_this->recMode == RECORDER_MODE_BASEBAND) { ImGui::NarrowIQNotice(); }
 
         // Recording path
         if (_this->folderSelect.render("##_recorder_fold_" + _this->name)) {
@@ -319,18 +328,18 @@ private:
             }
         }
 
-        if (_this->recording) { style::endDisabled(); }
+        if (recording) { style::endDisabled(); }
 
         // Show additional audio options
         if (_this->recMode == RECORDER_MODE_AUDIO) {
-            if (_this->recording) { style::beginDisabled(); }
+            if (recording) { style::beginDisabled(); }
             ImGui::LeftLabel("Stream");
             ImGui::FillWidth();
             if (ImGui::Combo(CONCAT("##_recorder_stream_", _this->name), &_this->streamId, _this->audioStreams.txt)) {
                 _this->selectStream(_this->audioStreams.value(_this->streamId));
                 config.edit().section(_this->name).set("audioStream", _this->audioStreams.key(_this->streamId));
             }
-            if (_this->recording) { style::endDisabled(); }
+            if (recording) { style::endDisabled(); }
 
             _this->updateAudioMeter(_this->audioLvl);
             ImGui::FillWidth();
@@ -344,11 +353,11 @@ private:
                 config.edit().section(_this->name).set("audioVolume", _this->audioVolume);
             }
 
-            if (_this->recording) { style::beginDisabled(); }
+            if (recording) { style::beginDisabled(); }
             if (ImGui::Checkbox(CONCAT("Stereo##_recorder_stereo_", _this->name), &_this->stereo)) {
                 config.edit().section(_this->name).set("stereo", _this->stereo);
             }
-            if (_this->recording) { style::endDisabled(); }
+            if (recording) { style::endDisabled(); }
 
             if (ImGui::Checkbox(CONCAT("Ignore silence##_recorder_ignore_silence_", _this->name), &_this->ignoreSilence)) {
                 config.edit().section(_this->name).set("ignoreSilence", _this->ignoreSilence);
@@ -361,7 +370,7 @@ private:
 
         // Opus is audio-only and needs an Opus-native sample rate; block the
         // record button (with a reason) rather than let start() fail.
-        if (_this->containers[_this->containerId] == wav::FORMAT_OPUS && !_this->recording) {
+        if (_this->containers[_this->containerId] == wav::FORMAT_OPUS && !recording) {
             if (_this->recMode != RECORDER_MODE_AUDIO) {
                 canRecord = false;
                 ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "Opus records audio only");
@@ -373,7 +382,7 @@ private:
             }
         }
 
-        if (!_this->recording) {
+        if (!recording) {
             if (!canRecord) { style::beginDisabled(); }
             if (ImGui::ActionButton(CONCAT("Record##_recorder_rec_", _this->name))) {
                 _this->start();
@@ -510,7 +519,6 @@ private:
         // Get data
         time_t now = time(0);
         tm* ltm = (timezones[timezoneId] == TIME_ZONE_UTC) ? gmtime(&now) : localtime(&now);
-        char buf[1024];
         double freq = gui::waterfall.getCenterFrequency();
         if (gui::waterfall.vfos.find(name) != gui::waterfall.vfos.end()) {
             freq += gui::waterfall.vfos[name]->generalOffset;
@@ -520,21 +528,14 @@ private:
         std::string type = (recMode == RECORDER_MODE_AUDIO) ? "audio" : "baseband";
 
         // Format to string
-        char freqStr[128];
-        char hourStr[128];
-        char minStr[128];
-        char secStr[128];
-        char dayStr[128];
-        char monStr[128];
-        char yearStr[128];
+        const std::string freqStr = fmt::format("{:.0f}Hz", freq);
+        const std::string hourStr = fmt::format("{:02d}", ltm->tm_hour);
+        const std::string minStr = fmt::format("{:02d}", ltm->tm_min);
+        const std::string secStr = fmt::format("{:02d}", ltm->tm_sec);
+        const std::string dayStr = fmt::format("{:02d}", ltm->tm_mday);
+        const std::string monStr = fmt::format("{:02d}", ltm->tm_mon + 1);
+        const std::string yearStr = fmt::format("{:02d}", ltm->tm_year + 1900);
         const char* modeStr = (recMode == RECORDER_MODE_AUDIO) ? "Unknown" : "IQ";
-        sprintf(freqStr, "%.0lfHz", freq);
-        sprintf(hourStr, "%02d", ltm->tm_hour);
-        sprintf(minStr, "%02d", ltm->tm_min);
-        sprintf(secStr, "%02d", ltm->tm_sec);
-        sprintf(dayStr, "%02d", ltm->tm_mday);
-        sprintf(monStr, "%02d", ltm->tm_mon + 1);
-        sprintf(yearStr, "%02d", ltm->tm_year + 1900);
         if (core::modComManager.getModuleName(name) == "radio") {
             int mode = -1;
             core::modComManager.callInterface(name, RADIO_IFACE_CMD_GET_MODE, NULL, &mode);
@@ -644,7 +645,8 @@ private:
     dsp::stereo_t audioLvl = { -100.0f, -100.0f };
 
     bool recording = false;
-    bool ignoringSilence = false;
+    // Written by the DSP handlers, shown by the menu.
+    std::atomic<bool> ignoringSilence{false};
     wav::Writer writer;
     std::recursive_mutex recMtx;
     dsp::stream<dsp::complex_t>* basebandStream = NULL;

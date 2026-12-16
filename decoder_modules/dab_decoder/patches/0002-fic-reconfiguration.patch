@@ -1,0 +1,92 @@
+Subject: [PATCH 2/3] fic: expose the current multiplex reconfiguration state
+
+DAB-Radio retains the first value it sees for each database field. The
+receiver needs the latest current FIG 0/7 configuration counter so it can
+rebuild after a reception gap that hides the FIG 0/0 announcement. Publish
+the ensemble ID, flags, and count separately from the database, and keep
+next-configuration MCI (including FIG 0/7) out of current state.
+
+Accept FIG 0/0 with its optional occurrence byte so the change flags
+remain available for ensembles that do not send a configuration counter.
+
+diff --git a/src/dab/dab_misc_info.h b/src/dab/dab_misc_info.h
+index 96515dc..be047d8 100644
+--- a/src/dab/dab_misc_info.h
++++ b/src/dab/dab_misc_info.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include <stdint.h>
++#include <optional>
+ 
+ // NOTE: This extra information that is given that we dont' really have a need for
+ 
+@@ -26,4 +27,8 @@ struct DAB_Datetime {
+ struct DAB_Misc_Info {
+     DAB_Datetime datetime;
+     DAB_CIF_Counter cif_counter;
++    // FIG 0/0 and the latest current-configuration FIG 0/7.
++    std::optional<uint16_t> ensemble_id;
++    uint8_t change_flags = 0;
++    std::optional<uint16_t> reconfiguration_count;
+ };
+\ No newline at end of file
+diff --git a/src/dab/fic/fig_processor.cpp b/src/dab/fic/fig_processor.cpp
+index b83f438..a00e8e5 100644
+--- a/src/dab/fic/fig_processor.cpp
++++ b/src/dab/fic/fig_processor.cpp
+@@ -172,6 +172,15 @@ void FIG_Processor::ProcessFIG_Type_0(tcb::span<const uint8_t> buf) {
+ 
+     auto field_buf = buf.subspan(1);
+ 
++    // DOC: ETSI EN 300 401
++    // Clause 5.2.2.1: for MCI, C/N = 1 signals the next configuration, which
++    // must not be mixed into the current one.
++    const bool is_mci = extension == 1 || extension == 2 || extension == 3 ||
++                        extension == 4 || extension == 7 || extension == 8;
++    if (header.cn && is_mci) {
++        return;
++    }
++
+     switch (extension) {
+     case 0 : ProcessFIG_Type_0_Ext_0 (header, field_buf); break;
+     case 1 : ProcessFIG_Type_0_Ext_1 (header, field_buf); break;
+@@ -265,7 +274,8 @@ void FIG_Processor::ProcessFIG_Type_0_Ext_0(
+ {
+     const int N = (int)buf.size();
+     const int nb_field_bytes = 4;
+-    if (N != nb_field_bytes) {
++    // A fifth byte, the occurrence change, follows while the change flags are set.
++    if (N != nb_field_bytes && N != nb_field_bytes+1) {
+         LOG_ERROR("fig 0/0 Length doesn't match expectations ({}/{})",
+             nb_field_bytes, N);
+         return;
+diff --git a/src/dab/radio_fig_handler.cpp b/src/dab/radio_fig_handler.cpp
+index 2b92fb2..28cb4b6 100644
+--- a/src/dab/radio_fig_handler.cpp
++++ b/src/dab/radio_fig_handler.cpp
+@@ -25,8 +25,14 @@ void Radio_FIG_Handler::OnEnsemble_1_ID(
+     }
+ 
+     if (m_misc_info) {
++        const auto id = ensemble_id.get_unique_identifier();
++        if (m_misc_info->ensemble_id != id) {
++            m_misc_info->ensemble_id = id;
++            m_misc_info->reconfiguration_count.reset();
++        }
+         m_misc_info->cif_counter.upper_count = cif_upper;
+         m_misc_info->cif_counter.lower_count = cif_lower;
++        m_misc_info->change_flags = change_flags;
+     }
+ }
+ 
+@@ -315,6 +321,10 @@ void Radio_FIG_Handler::OnServiceLinkage_1_DRM_ID(
+ void Radio_FIG_Handler::OnConfigurationInformation_1(
+     const uint8_t nb_services, const uint16_t reconfiguration_count)
+ {
++    // The database retains its first value. The receiver needs the latest count.
++    if (m_misc_info && m_misc_info->ensemble_id) {
++        m_misc_info->reconfiguration_count = reconfiguration_count;
++    }
+     if (!m_updater) return;
+     auto& u = m_updater->GetEnsembleUpdater();
+     u.SetNumberServices(nb_services);

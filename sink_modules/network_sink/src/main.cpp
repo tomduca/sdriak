@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <utils/networking.h>
 #include <imgui.h>
 #include <module.h>
@@ -11,6 +12,8 @@
 #include <config.h>
 #include <gui/style.h>
 #include <core.h>
+#include <atomic>
+#include <memory>
 
 #define CONCAT(a, b) ((std::string(a) + b).c_str())
 
@@ -30,6 +33,56 @@ enum {
 };
 
 const char* sinkModesTxt = "TCP\0UDP\0";
+
+namespace {
+    class NetworkSinkSession {
+    public:
+        explicit NetworkSinkSession(net::Conn connection)
+            : connection(std::move(connection)) {}
+
+        bool isOpen() const {
+            return active.load() && connection && connection->isOpen();
+        }
+
+        // A blocking send: a TCP client gets every sample, and a client that
+        // reads slowly paces the whole receiver (the stream backs up through
+        // the demodulator into the IQ front end). close() from another thread
+        // shuts the socket down, which wakes a send blocked here.
+        bool write(int count, uint8_t* data) {
+            if (!isOpen()) { return false; }
+            if (!connection->write(count, data)) {
+                active = false;
+                connection->close();
+                return false;
+            }
+            return true;
+        }
+
+        void close() {
+            active = false;
+            if (connection) { connection->close(); }
+        }
+
+        // TCP only. Clients never send anything, so one pending read sees an
+        // orderly or reset close even while no audio flows; the read worker
+        // then marks the connection closed. Anything a client does send is
+        // discarded.
+        void watchPeer() {
+            connection->readAsync(sizeof(peerBuf), peerBuf, onPeerData, this, false);
+        }
+
+    private:
+        static void onPeerData(int, uint8_t*, void* ctx) {
+            ((NetworkSinkSession*)ctx)->watchPeer();
+        }
+
+        // Declared before the connection so it outlives the read worker,
+        // which the connection's destructor joins.
+        uint8_t peerBuf[256];
+        net::Conn connection;
+        std::atomic<bool> active{true};
+    };
+}
 
 class NetworkSink : SinkManager::Sink {
 public:
@@ -53,7 +106,7 @@ public:
             stream.ensure("listening", false);
 
             std::string host;
-            if (stream.tryGet("hostname", host)) { strcpy(hostname, host.c_str()); }
+            if (stream.tryGet("hostname", host)) { std::snprintf(hostname, sizeof(hostname), "%s", host.c_str()); }
             stream.tryGet("port", port);
             stream.tryGet("protocol", modeId);
             stream.tryGet("sampleRate", sampleRate);
@@ -130,7 +183,13 @@ public:
     void menuHandler() {
         float menuWidth = ImGui::GetContentRegionAvail().x;
 
-        bool listening = (listener && listener->isListening()) || (conn && conn->isOpen());
+        bool connected = false;
+        bool listening = false;
+        {
+            std::lock_guard lck(sessionMtx);
+            connected = session && session->isOpen();
+            listening = connected || (listener && listener->isListening());
+        }
 
         if (listening) { style::beginDisabled(); }
         if (ImGui::InputText(CONCAT("##_network_sink_host_", _streamName), hostname, 1023)) {
@@ -176,7 +235,7 @@ public:
 
         ImGui::TextUnformatted("Status:");
         ImGui::SameLine();
-        if (conn && conn->isOpen()) {
+        if (connected) {
             ImGui::TextColored(ImVec4(0.0, 1.0, 0.0, 1.0), (modeId == SINK_MODE_TCP) ? "Connected" : "Sending");
         }
         else if (listening) {
@@ -208,63 +267,119 @@ private:
     }
 
     void startServer() {
+        net::Listener newListener;
+        std::shared_ptr<NetworkSinkSession> newSession;
         try {
             if (modeId == SINK_MODE_TCP) {
-                listener = net::listen(hostname, port);
-                if (listener) {
-                    listener->acceptAsync(clientHandler, this);
-                }
+                newListener = net::listen(hostname, port);
             }
             else {
-                conn = net::openUDP("0.0.0.0", port, hostname, port, false);
+                newSession = std::make_shared<NetworkSinkSession>(
+                    net::openUDP("0.0.0.0", port, hostname, port, false));
             }
         }
         catch (const std::exception& e) {
             flog::error("Failed to open socket: {}", e.what());
+            return;
         }
+
+        // Anything left from a previous run is released only after
+        // sessionMtx: a listener's destructor joins its accept worker, which
+        // itself takes sessionMtx in clientHandler().
+        net::Listener oldListener;
+        std::shared_ptr<NetworkSinkSession> oldSession;
+        {
+            std::lock_guard lck(sessionMtx);
+            stopping = false;
+            oldListener = std::move(listener);
+            oldSession = std::move(session);
+            listener = std::move(newListener);
+            session = std::move(newSession);
+            if (listener) { listener->acceptAsync(clientHandler, this); }
+        }
+        if (oldSession) { oldSession->close(); }
     }
 
     void stopServer() {
-        if (conn) { conn->close(); }
-        if (listener) { listener->close(); }
+        std::shared_ptr<NetworkSinkSession> oldSession;
+        net::Listener oldListener;
+        {
+            std::lock_guard lck(sessionMtx);
+            stopping = true;
+            oldSession = std::move(session);
+            oldListener = std::move(listener);
+        }
+        if (oldSession) { oldSession->close(); }
+        if (oldListener) { oldListener->close(); }
     }
 
     static void monoHandler(float* samples, int count, void* ctx) {
         NetworkSink* _this = (NetworkSink*)ctx;
-        std::lock_guard lck(_this->connMtx);
-        if (!_this->conn || !_this->conn->isOpen()) { return; }
+        std::shared_ptr<NetworkSinkSession> activeSession;
+        {
+            std::lock_guard lck(_this->sessionMtx);
+            activeSession = _this->session;
+        }
+        if (!activeSession || !activeSession->isOpen()) { return; }
+        std::lock_guard bufferLck(_this->netBufMtx);
 
         volk_32f_s32f_convert_16i(_this->netBuf, (float*)samples, 32768.0f, count);
 
-        _this->conn->write(count * sizeof(int16_t), (uint8_t*)_this->netBuf);
+        activeSession->write(count * sizeof(int16_t), (uint8_t*)_this->netBuf);
     }
 
     static void stereoHandler(dsp::stereo_t* samples, int count, void* ctx) {
         NetworkSink* _this = (NetworkSink*)ctx;
-        std::lock_guard lck(_this->connMtx);
-        if (!_this->conn || !_this->conn->isOpen()) { return; }
+        std::shared_ptr<NetworkSinkSession> activeSession;
+        {
+            std::lock_guard lck(_this->sessionMtx);
+            activeSession = _this->session;
+        }
+        if (!activeSession || !activeSession->isOpen()) { return; }
+        std::lock_guard bufferLck(_this->netBufMtx);
 
         volk_32f_s32f_convert_16i(_this->netBuf, (float*)samples, 32768.0f, count * 2);
 
-        _this->conn->write(count * 2 * sizeof(int16_t), (uint8_t*)_this->netBuf);
+        activeSession->write(count * 2 * sizeof(int16_t), (uint8_t*)_this->netBuf);
     }
 
     static void clientHandler(net::Conn client, void* ctx) {
         NetworkSink* _this = (NetworkSink*)ctx;
 
+        // A client that vanished without closing is dropped by the kernel
+        // within about 25 s (keepalive: 10 s idle, then 3 probes 5 s apart),
+        // and a send blocked on it gives up after 20 s where the platform
+        // supports TCP_USER_TIMEOUT. A client that is alive but not reading
+        // stays connected and paces the receiver.
+        client->setLivenessChecks(10, 5, 3, 20000);
+        auto newSession = std::make_shared<NetworkSinkSession>(std::move(client));
+
+        // The first client keeps the stream while it is healthy; a second one
+        // is refused at once instead of waiting silently in the backlog.
+        std::shared_ptr<NetworkSinkSession> oldSession;
+        bool accepted = false;
+        bool stopping = false;
         {
-            std::lock_guard lck(_this->connMtx);
-            _this->conn = std::move(client);
+            std::lock_guard lck(_this->sessionMtx);
+            stopping = _this->stopping;
+            if (!stopping) {
+                accepted = !(_this->session && _this->session->isOpen());
+                if (accepted) {
+                    oldSession = std::move(_this->session);
+                    _this->session = newSession;
+                }
+                if (_this->listener && _this->listener->isListening()) {
+                    _this->listener->acceptAsync(clientHandler, _this);
+                }
+            }
         }
-
-        if (_this->conn) {
-            _this->conn->waitForEnd();
-            _this->conn->close();
+        if (oldSession) { oldSession->close(); }
+        if (!accepted) {
+            if (!stopping) { flog::info("Network sink: refused a client, another one is connected"); }
+            newSession->close();
+            return;
         }
-        else {
-        }
-
-        _this->listener->acceptAsync(clientHandler, _this);
+        newSession->watchPeer();
     }
 
     SinkManager::Stream* _stream;
@@ -289,10 +404,12 @@ private:
     bool stereo = false;
 
     int16_t* netBuf;
+    std::mutex netBufMtx;
 
     net::Listener listener;
-    net::Conn conn;
-    std::mutex connMtx;
+    std::shared_ptr<NetworkSinkSession> session;
+    std::mutex sessionMtx;
+    bool stopping = true;
 };
 
 class NetworkSinkModule : public ModuleManager::Instance {

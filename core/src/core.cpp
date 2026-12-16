@@ -14,6 +14,7 @@
 #include <config.h>
 #include <core.h>
 #include <utils/curl_init.h>
+#include <utils/proxy.h>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -24,6 +25,8 @@
 #include <stb_image_resize.h>
 #include <gui/gui.h>
 #include <signal_path/signal_path.h>
+#include <gui/remote/browser.h>
+#include <gui/ui_dispatcher.h>
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -50,22 +53,53 @@ namespace core {
         return ConfigManager::flushAll();
     }
 
+    // Whole span, no local zoom.
+    static void resetWaterfallSpan(double span) {
+        gui::waterfall.setBandwidth(span);
+        gui::waterfall.setViewOffset(0);
+        gui::waterfall.setViewBandwidth(span);
+        gui::mainWindow.setViewBandwidthSlider(1.0);
+    }
+
     void setInputSampleRate(double samplerate) {
+        setInputSampleRate(samplerate, false);
+    }
+
+    void setInputSampleRate(double samplerate, bool discardQueuedIq) {
         // Forward this to the server
         if (args["server"].b()) { server::setInputSampleRate(samplerate); return; }
         
         // Update IQ frontend input samplerate and get effective samplerate
-        sigpath::iqFrontEnd.setSampleRate(samplerate);
+        sigpath::iqFrontEnd.setSampleRate(samplerate, discardQueuedIq);
         double effectiveSr  = sigpath::iqFrontEnd.getEffectiveSamplerate();
         
-        // Reset zoom
-        gui::waterfall.setBandwidth(effectiveSr);
-        gui::waterfall.setViewOffset(0);
-        gui::waterfall.setViewBandwidth(effectiveSr);
-        gui::mainWindow.setViewBandwidthSlider(1.0);
+        // Reset zoom. A span set by the source replaces the rate as the
+        // waterfall's width; the DSP still runs at the effective rate.
+        double span = sigpath::iqFrontEnd.displaySpanOverride();
+        resetWaterfallSpan((span > 0.0) ? span : effectiveSr);
 
         // Debug logs
         flog::info("New DSP samplerate: {0} (source samplerate is {1})", effectiveSr, samplerate);
+    }
+
+    void setDisplaySpan(double spanHz) {
+        if (args["server"].b() || !(spanHz > 0.0)) { return; }
+        const bool changed = (spanHz != gui::waterfall.getBandwidth());
+        sigpath::iqFrontEnd.setDisplaySpanOverride(spanHz);
+        resetWaterfallSpan(spanHz);
+        gui::mainWindow.displaySpanConfirmed(spanHz);
+        gui::mainWindow.clampVFOsToSpan();
+        if (changed) { gui::waterfall.resetHistory(); }
+    }
+
+    void clearDisplaySpan() {
+        if (args["server"].b() || sigpath::iqFrontEnd.displaySpanOverride() == 0.0) { return; }
+        sigpath::iqFrontEnd.setDisplaySpanOverride(0.0);
+        const double effectiveSr = sigpath::iqFrontEnd.getEffectiveSamplerate();
+        const bool changed = (effectiveSr != gui::waterfall.getBandwidth());
+        resetWaterfallSpan(effectiveSr);
+        gui::mainWindow.clampVFOsToSpan();
+        if (changed) { gui::waterfall.resetHistory(); }
     }
 
     // Relative paths from the config (e.g. "./modules" on Windows, "../Plugins"
@@ -96,6 +130,27 @@ namespace core {
         return resolveConfigPath(core::configManager.read().value("resourcesDirectory", std::string()));
     }
 };
+
+static void addDefaultModuleInstance(ConfigManager::EditSection& instances,
+                                     const std::string& defaultName, const json& defaultInstance) {
+    const json* entries = instances.peek();
+    // Missing or invalid module lists are repaired from the defaults below.
+    if (!entries || !entries->is_object()) { return; }
+
+    const auto& module = defaultInstance.at("module");
+    const bool alreadyPresent = std::any_of(entries->begin(), entries->end(), [&](const json& entry) {
+        if (entry.is_string()) { return entry == module; }
+        const auto type = entry.find("module");
+        return type != entry.end() && *type == module;
+    });
+    if (alreadyPresent) { return; }
+
+    std::string name = defaultName;
+    for (int suffix = 2; instances.contains(name); ++suffix) {
+        name = defaultName + " (" + std::to_string(suffix) + ")";
+    }
+    instances.set(name, defaultInstance);
+}
 
 // main
 int sdrpp_main(int argc, char* argv[]) {
@@ -148,11 +203,18 @@ int sdrpp_main(int argc, char* argv[]) {
     }
 
     // ======== DEFAULT CONFIG ========
-    constexpr int CURRENT_CONFIG_VERSION = 1;
-    json defConfig;
     // Increment when a released core config needs an explicit migration. Nested
     // subsystems may carry their own versions as frequencyMemory does below.
-    defConfig["configVersion"] = CURRENT_CONFIG_VERSION;
+    constexpr int CURRENT_CONFIG_VERSION = 2;
+#ifdef SDRIAK_HAS_DAB_DECODER
+    constexpr int DEFAULT_CONFIG_VERSION = CURRENT_CONFIG_VERSION;
+#else
+    // Defer the version 2 migration, which adds the modules new in version 2,
+    // until a build with DAB opens this config.
+    constexpr int DEFAULT_CONFIG_VERSION = 1;
+#endif
+    json defConfig;
+    defConfig["configVersion"] = DEFAULT_CONFIG_VERSION;
     defConfig["bandColors"]["amateur"] = "#FF0000FF";
     defConfig["bandColors"]["aviation"] = "#00FF00FF";
     defConfig["bandColors"]["broadcast"] = "#0000FFFF";
@@ -242,6 +304,8 @@ int sdrpp_main(int argc, char* argv[]) {
     defConfig["moduleInstances"]["LimeSDR Source"]["enabled"] = true;
     defConfig["moduleInstances"]["Network Source"]["module"] = "network_source";
     defConfig["moduleInstances"]["Network Source"]["enabled"] = true;
+    defConfig["moduleInstances"]["OpenWebRX+ Source"]["module"] = "openwebrx_source";
+    defConfig["moduleInstances"]["OpenWebRX+ Source"]["enabled"] = true;
     defConfig["moduleInstances"]["PerseusSDR Source"]["module"] = "perseus_source";
     defConfig["moduleInstances"]["PerseusSDR Source"]["enabled"] = true;
     defConfig["moduleInstances"]["PlutoSDR Source"]["module"] = "plutosdr_source";
@@ -260,12 +324,18 @@ int sdrpp_main(int argc, char* argv[]) {
     defConfig["moduleInstances"]["RTL-TCP Source"]["enabled"] = true;
     defConfig["moduleInstances"]["SDRplay Source"]["module"] = "sdrplay_source";
     defConfig["moduleInstances"]["SDRplay Source"]["enabled"] = true;
+#ifdef SDRIAK_HAS_MIRISDR_SOURCE
+    defConfig["moduleInstances"]["MiriSDR Source"]["module"] = "mirisdr_source";
+    defConfig["moduleInstances"]["MiriSDR Source"]["enabled"] = true;
+#endif
     defConfig["moduleInstances"]["SDRIAK Server Source"]["module"] = "sdriak_server_source";
     defConfig["moduleInstances"]["SDRIAK Server Source"]["enabled"] = true;
     defConfig["moduleInstances"]["Spectran HTTP Source"]["module"] = "spectran_http_source";
     defConfig["moduleInstances"]["Spectran HTTP Source"]["enabled"] = true;
     defConfig["moduleInstances"]["SpyServer Source"]["module"] = "spyserver_source";
     defConfig["moduleInstances"]["SpyServer Source"]["enabled"] = true;
+    defConfig["moduleInstances"]["UberSDR Source"]["module"] = "ubersdr_source";
+    defConfig["moduleInstances"]["UberSDR Source"]["enabled"] = true;
     defConfig["moduleInstances"]["USRP Source"]["module"] = "usrp_source";
     defConfig["moduleInstances"]["USRP Source"]["enabled"] = true;
 
@@ -273,6 +343,9 @@ int sdrpp_main(int argc, char* argv[]) {
     defConfig["moduleInstances"]["Network Sink"] = "network_sink";
 
     defConfig["moduleInstances"]["Radio"] = "radio";
+#ifdef SDRIAK_HAS_DAB_DECODER
+    defConfig["moduleInstances"]["DAB Decoder"] = {{"module", "dab_decoder"}, {"enabled", false}};
+#endif
     defConfig["moduleInstances"]["Radiosonde Decoder"]["module"] = "radiosonde_decoder";
     defConfig["moduleInstances"]["Radiosonde Decoder"]["enabled"] = false;
 
@@ -325,6 +398,13 @@ int sdrpp_main(int argc, char* argv[]) {
 
     defConfig["vfoColors"]["Radio"] = "#FFFFFF";
 
+    // Proxy for every libcurl handle (utils/proxy.h); the Network menu edits it.
+    defConfig["network"]["proxyMode"] = "system";
+    defConfig["network"]["proxyUrl"] = "";
+    defConfig["network"]["proxyUser"] = "";
+    defConfig["network"]["proxyPassword"] = "";
+    defConfig["network"]["noProxy"] = "";
+
 #ifdef __ANDROID__
     defConfig["lockMenuOrder"] = true;
 #else
@@ -352,6 +432,19 @@ int sdrpp_main(int argc, char* argv[]) {
     bool firstStart = !std::filesystem::exists(root + "/config.json");
     core::configManager.load(defConfig);
 
+    // Before any module or network work: every libcurl handle reads it.
+    {
+        auto configAccess = core::configManager.read();
+        auto network = configAccess.section("network");
+        net::proxy::Config proxy;
+        proxy.mode = net::proxy::modeFromName(network.value("proxyMode", std::string("system")));
+        proxy.url = network.value("proxyUrl", std::string());
+        proxy.user = network.value("proxyUser", std::string());
+        proxy.password = network.value("proxyPassword", std::string());
+        proxy.noProxy = network.value("noProxy", std::string());
+        net::proxy::setConfig(proxy);
+        flog::info("Network: proxy {}", net::proxy::effective().description);
+    }
 
     core::configManager.enableAutoSave();
 
@@ -364,6 +457,9 @@ int sdrpp_main(int argc, char* argv[]) {
         configAccess.set("modules", json::array({
             "airspy_source.so",
             "airspyhf_source.so",
+#ifdef SDRIAK_HAS_MIRISDR_SOURCE
+            "mirisdr_source.so",
+#endif
             "hackrf_source.so",
             "hermes_source.so",
             "hydrasdr_source.so",
@@ -376,10 +472,15 @@ int sdrpp_main(int argc, char* argv[]) {
             "sdriak_server_source.so",
             "spyserver_source.so",
             "kiwisdr_source.so",
+            "ubersdr_source.so",
+            "openwebrx_source.so",
 
             "network_sink.so",
             "audio_sink.so",
 
+#ifdef SDRIAK_HAS_DAB_DECODER
+            "dab_decoder.so",
+#endif
             "m17_decoder.so",
             "meteor_demodulator.so",
             "radio.so",
@@ -398,13 +499,28 @@ int sdrpp_main(int argc, char* argv[]) {
         int storedConfigVersion = 0;
         const bool validConfigVersion =
             configAccess.tryGet("configVersion", storedConfigVersion);
-        if (!validConfigVersion || storedConfigVersion < CURRENT_CONFIG_VERSION) {
+        if (!validConfigVersion || storedConfigVersion < DEFAULT_CONFIG_VERSION) {
             flog::info("Migrating core config schema from version {0} to {1}",
                        storedConfigVersion,
-                       CURRENT_CONFIG_VERSION);
-            // Version 1 establishes the explicit schema marker. Future migrations
-            // run immediately before advancing this value.
-            configAccess.set("configVersion", CURRENT_CONFIG_VERSION);
+                       DEFAULT_CONFIG_VERSION);
+            if (storedConfigVersion < 2) {
+                // Modules added in version 2 join existing configs once, as on a fresh install.
+                const auto& defaults = defConfig.at("moduleInstances");
+                auto instances = configAccess.section("moduleInstances");
+                for (const char* name : {
+#ifdef SDRIAK_HAS_DAB_DECODER
+                         "DAB Decoder",
+#endif
+#ifdef SDRIAK_HAS_MIRISDR_SOURCE
+                         "MiriSDR Source",
+#endif
+                         "UberSDR Source",
+                         "OpenWebRX+ Source",
+                     }) {
+                    addDefaultModuleInstance(instances, name, defaults.at(name));
+                }
+            }
+            configAccess.set("configVersion", DEFAULT_CONFIG_VERSION);
         }
         else if (storedConfigVersion > CURRENT_CONFIG_VERSION) {
             flog::warn("Core config schema version {0} is newer than supported version {1}; "
@@ -523,16 +639,19 @@ int sdrpp_main(int argc, char* argv[]) {
     flog::info("Loading band plans color table");
     bandplan::loadColorTable(bandColors);
 
+    gui::uiDispatcher().open();
     gui::mainWindow.init();
 
     flog::info("Ready.");
 
     // Run render loop (TODO: CHECK RETURN VALUE)
     backend::renderLoop();
+    gui::uiDispatcher().close();
 
     bool coreConfigSaved = true;
 
-    // On android, none of this shutdown should happen due to the way the UI works
+    // On Android the activity can restart the render loop in the same process.
+    // The modules and libcurl stay initialized across that restart.
 #ifndef __ANDROID__
     // The render loop has ended but modules are still alive, so the selected
     // radio mode can still be sampled for the active band's stack.
@@ -554,6 +673,10 @@ int sdrpp_main(int argc, char* argv[]) {
     //     core::moduleManager.deleteInstance(core::moduleManager.instances.begin()->first);
     // }
 
+    // Directory fetches and receiver probes stop before modules end: a probe
+    // runs module code on its own thread.
+    remote::shutdown();
+
     // Shut down all modules
     for (auto& [name, mod] : core::moduleManager.modules) {
         mod.end();
@@ -566,9 +689,8 @@ int sdrpp_main(int argc, char* argv[]) {
     sigpath::iqFrontEnd.stop();
 
     coreConfigSaved = core::configManager.shutdown();
-#endif
-
     curl::cleanup();
+#endif
 
     if (coreConfigSaved) {
         flog::info("Exiting successfully");

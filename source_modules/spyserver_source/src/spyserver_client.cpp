@@ -3,47 +3,92 @@
 #include <algorithm>
 #include <cstring>
 #include <chrono>
+#include <stdexcept>
+#include <utility>
 #include <utils/flog.h>
+#include <utils/proxy.h>
 
 using namespace std::chrono_literals;
 
 namespace spyserver {
-    SpyServerClientClass::SpyServerClientClass(net::Conn conn, dsp::stream<dsp::complex_t>* out) {
-        readBuf = new uint8_t[SPYSERVER_MAX_MESSAGE_BODY_SIZE];
-        writeBuf = new uint8_t[SPYSERVER_MAX_MESSAGE_BODY_SIZE];
-        client = std::move(conn);
-        output = out;
-
-        output->clearWriteStop();
-
-        sendHandshake("SDRIAK");
-
-        client->readAsync(sizeof(SpyServerMessageHeader), (uint8_t*)&receivedHeader, dataHandler, this);
+    SpyServerClientClass::SpyServerClientClass(net::Conn conn, dsp::stream<dsp::complex_t>* out,
+                                             bool publishIq, Callbacks callbacks)
+        : client(std::move(conn)), m_callbacks(std::move(callbacks)),
+          readBuf(new uint8_t[SPYSERVER_MAX_MESSAGE_BODY_SIZE]), m_acceptIq(publishIq), output(out) {
+        if (!sendHandshake("SDRIAK")) { throw std::runtime_error("Could not send SpyServer handshake"); }
+        client->setLivenessChecks(5, 2, 3, 10000);
+        if (publishIq) { output->clearWriteStop(); }
+        m_controlThread = std::thread(&SpyServerClientClass::controlLoop, this);
+        try {
+            m_receiveThread = std::thread(&SpyServerClientClass::receiveLoop, this);
+        }
+        catch (...) {
+            close();
+            throw;
+        }
     }
 
     SpyServerClientClass::~SpyServerClientClass() {
         close();
-        delete[] readBuf;
-        delete[] writeBuf;
     }
 
-    void SpyServerClientClass::startStream() {
+    std::optional<uint64_t> SpyServerClientClass::tryStartStream() {
+        std::unique_lock lock(m_iqMtx, std::try_to_lock);
+        if (!lock || !isOpen()) { return std::nullopt; }
+        const auto baseline = m_samplesPublished.load();
         output->clearWriteStop();
+        m_acceptIq = true;
         setSetting(SPYSERVER_SETTING_STREAMING_ENABLED, true);
+        return baseline;
     }
 
     void SpyServerClientClass::stopStream() {
+        m_acceptIq = false;
         output->stopWriter();
         setSetting(SPYSERVER_SETTING_STREAMING_ENABLED, false);
     }
 
     void SpyServerClientClass::close() {
+        if (m_closing.exchange(true)) { return; }
+        {
+            std::lock_guard lock(m_controlMtx);
+            m_stopControl = true;
+        }
+        m_controlCv.notify_one();
         output->stopWriter();
         client->close();
+        if (m_receiveThread.joinable()) { m_receiveThread.join(); }
+        if (m_controlThread.joinable()) { m_controlThread.join(); }
     }
 
-    bool SpyServerClientClass::isOpen() {
-        return client->isOpen();
+    bool SpyServerClientClass::isOpen() const {
+        return !m_closing && m_failure == Failure::None;
+    }
+
+    const char* SpyServerClientClass::failureReason() const {
+        switch (m_failure.load()) {
+            case Failure::PeerClosed: return "SpyServer closed the connection";
+            case Failure::WriteFailed: return "Could not send a SpyServer command";
+            case Failure::QueueFull: return "SpyServer command queue is full";
+            case Failure::InvalidMessage: return "SpyServer sent an invalid message";
+            case Failure::UnsupportedIq: return "SpyServer sent unsupported 24-bit IQ";
+            case Failure::None: return "";
+        }
+        return "";
+    }
+
+    void SpyServerClientClass::notifyProgress() const {
+        if (m_callbacks.progress) { m_callbacks.progress(); }
+    }
+
+    void SpyServerClientClass::fail(Failure failure) {
+        {
+            std::lock_guard lock(deviceInfoMtx);
+            auto expected = Failure::None;
+            if (m_closing || !m_failure.compare_exchange_strong(expected, failure)) { return; }
+        }
+        deviceInfoCnd.notify_all();
+        notifyProgress();
     }
 
     int SpyServerClientClass::computeDigitalGain(int serverBits, int deviceGain, int decimationId) {
@@ -62,22 +107,158 @@ namespace spyserver {
         }
     }
 
-    bool SpyServerClientClass::waitForDevInfo(int timeoutMS) {
+    bool SpyServerClientClass::waitForDevInfo(int timeoutMS, const std::atomic<bool>* cancelled) {
         std::unique_lock lck(deviceInfoMtx);
-        auto now = std::chrono::system_clock::now();
-        deviceInfoCnd.wait_until(lck, now + (timeoutMS * 1ms), [this]() { return deviceInfoAvailable; });
-        return deviceInfoAvailable;
+        const auto deadline = Clock::now() + timeoutMS * 1ms;
+        while (!deviceInfoAvailable && isOpen() && !(cancelled && *cancelled)) {
+            const auto now = Clock::now();
+            if (now >= deadline) { break; }
+            deviceInfoCnd.wait_until(lck, cancelled ? (std::min)(deadline, now + 25ms) : deadline);
+        }
+        return deviceInfoAvailable && isOpen() && !(cancelled && *cancelled);
     }
 
-    void SpyServerClientClass::sendCommand(uint32_t command, void* data, int len) {
-        SpyServerCommandHeader* hdr = (SpyServerCommandHeader*)writeBuf;
-        hdr->CommandType = command;
-        hdr->BodySize = len;
-        memcpy(&writeBuf[sizeof(SpyServerCommandHeader)], data, len);
-        client->write(sizeof(SpyServerCommandHeader) + len, writeBuf);
+    bool SpyServerClientClass::sendCommand(uint32_t command, const void* data, int len) {
+        const SpyServerCommandHeader header{command, (uint32_t)len};
+        writeBuf.resize(sizeof(header) + len);
+        memcpy(writeBuf.data(), &header, sizeof(header));
+        if (len > 0) { memcpy(writeBuf.data() + sizeof(header), data, len); }
+        return client->write((int)writeBuf.size(), writeBuf.data());
     }
 
-    void SpyServerClientClass::sendHandshake(std::string appName) {
+    void SpyServerClientClass::ping(std::function<void(bool, uint64_t)> onPong) {
+        enqueueControl({0, 0, std::move(onPong)});
+    }
+
+    void SpyServerClientClass::enqueueControl(Control control) {
+        std::unique_lock lock(m_controlMtx);
+        if (m_stopControl || !isOpen()) { return; }
+        if (!control.onPong && control.setting != SPYSERVER_SETTING_STREAMING_ENABLED && !m_controls.empty()
+            && !m_controls.back().onPong && m_controls.back().setting == control.setting) {
+            m_controls.back().value = control.value;
+        }
+        else if (m_controls.size() < 128) {
+            m_controls.push_back(std::move(control));
+        }
+        else {
+            m_stopControl = true;
+            m_controls.clear();
+            lock.unlock();
+            fail(Failure::QueueFull);
+        }
+        m_controlCv.notify_one();
+    }
+
+    void SpyServerClientClass::controlLoop() {
+        for (;;) {
+            Control control;
+            {
+                std::unique_lock lock(m_controlMtx);
+                m_controlCv.wait(lock, [this] { return m_stopControl || !m_controls.empty(); });
+                if (m_stopControl) { return; }
+                control = std::move(m_controls.front());
+                m_controls.pop_front();
+            }
+            if (control.onPong) {
+                {
+                    std::lock_guard lock(m_pingMtx);
+                    m_pings.push_back({Clock::now(), std::move(control.onPong)});
+                }
+                if (!sendCommand(SPYSERVER_CMD_PING, nullptr, 0)) { fail(Failure::WriteFailed); return; }
+            }
+            else {
+                const SpyServerSettingTarget target{control.setting, control.value};
+                if (!sendCommand(SPYSERVER_CMD_SET_SETTING, &target, sizeof(target))) { fail(Failure::WriteFailed); return; }
+            }
+        }
+    }
+
+    void SpyServerClientClass::handlePong() {
+        PendingPing p;
+        {
+            std::lock_guard lck(m_pingMtx);
+            if (m_pings.empty()) { return; }
+            p = std::move(m_pings.front());
+            m_pings.pop_front();
+        }
+        if (p.onPong) { p.onPong(true, m_samplesPublished.load()); }
+    }
+
+    void SpyServerClientClass::expirePings() {
+        std::vector<PendingPing> expired;
+        {
+            std::lock_guard lck(m_pingMtx);
+            const auto deadline = Clock::now() - kPongTimeout;
+            while (!m_pings.empty() && m_pings.front().sentAt < deadline) {
+                expired.push_back(std::move(m_pings.front()));
+                m_pings.pop_front();
+            }
+        }
+        for (auto& p : expired) {
+            if (p.onPong) { p.onPong(false, m_samplesPublished.load()); }
+        }
+    }
+
+    bool SpyServerClientClass::clientSync(SpyServerClientSync& out) const {
+        std::lock_guard lck(m_syncMtx);
+        out = m_sync;
+        return m_syncValid;
+    }
+
+    SpyServerClientClass::IqMeter SpyServerClientClass::readIqMeter() {
+        std::lock_guard lck(m_meterMtx);
+        IqMeter m = m_meter;
+        m_meter = IqMeter();
+        return m;
+    }
+
+    void SpyServerClientClass::meterUInt8(const uint8_t* data, size_t values) {
+        int peak = 0;
+        uint64_t railed = 0;
+        for (size_t i = 0; i < values; i++) {
+            const int v = (int)data[i] - 128;
+            peak = (std::max)(peak, v < 0 ? -v : v);
+            if (data[i] == 0 || data[i] == 255) { railed++; }
+        }
+        std::lock_guard lck(m_meterMtx);
+        m_meter.peak = (std::max)(m_meter.peak, (float)peak / 128.0f);
+        m_meter.railed += railed;
+        m_meter.values += values;
+    }
+
+    void SpyServerClientClass::meterInt16(const int16_t* data, size_t values) {
+        int peak = 0;
+        uint64_t railed = 0;
+        for (size_t i = 0; i < values; i++) {
+            const int v = data[i];
+            peak = (std::max)(peak, v < 0 ? -v : v);
+            if (v >= 32767 || v <= -32767) { railed++; }
+        }
+        std::lock_guard lck(m_meterMtx);
+        m_meter.peak = (std::max)(m_meter.peak, (float)peak / 32768.0f);
+        m_meter.railed += railed;
+        m_meter.values += values;
+    }
+
+    void SpyServerClientClass::handleFft(const uint8_t* data, int count) {
+        if (!m_callbacks.fft || count <= 0) { return; }
+        // Measured: a larger offset brightens the bins (byte = 255 * (dB +
+        // offset + range) / range), the reverse of jp's reconstruction.
+        const float offset = (float)m_fftDbOffset.load();
+        const float range = (float)m_fftDbRange.load();
+        m_fftDb.resize((size_t)count);
+        for (int i = 0; i < count; i++) {
+            m_fftDb[(size_t)i] = -offset - range * (1.0f - (float)data[i] / 255.0f);
+        }
+        FftFrame frame;
+        frame.bins = m_fftDb.data();
+        frame.count = count;
+        frame.arrival = Clock::now();
+        frame.iqIndex = m_samplesPublished.load();
+        m_callbacks.fft(frame);
+    }
+
+    bool SpyServerClientClass::sendHandshake(std::string appName) {
         int totSize = sizeof(SpyServerClientHandshake) + appName.size();
         uint8_t* buf = new uint8_t[totSize];
 
@@ -85,95 +266,104 @@ namespace spyserver {
         cmdHandshake->ProtocolVersion = SPYSERVER_PROTOCOL_VERSION;
 
         memcpy(&buf[sizeof(SpyServerClientHandshake)], appName.c_str(), appName.size());
-        sendCommand(SPYSERVER_CMD_HELLO, buf, totSize);
-
+        const bool sent = sendCommand(SPYSERVER_CMD_HELLO, buf, totSize);
         delete[] buf;
+        return sent;
     }
 
     void SpyServerClientClass::setSetting(uint32_t setting, uint32_t arg) {
-        SpyServerSettingTarget target;
-        target.Setting = setting;
-        target.Value = arg;
-        sendCommand(SPYSERVER_CMD_SET_SETTING, &target, sizeof(SpyServerSettingTarget));
+        enqueueControl({setting, arg, {}});
     }
 
-    int SpyServerClientClass::readSize(int count, uint8_t* buffer) {
-        int read = 0;
-        int len = 0;
-        while (read < count) {
-            len = client->read(count - read, &buffer[read]);
-            if (len <= 0) { return len; }
-            read += len;
-        }
-        return read;
-    }
-
-    void SpyServerClientClass::dataHandler(int count, uint8_t* buf, void* ctx) {
-        SpyServerClientClass* _this = (SpyServerClientClass*)ctx;
-
-        if (count < sizeof(SpyServerMessageHeader)) {
-            _this->readSize(sizeof(SpyServerMessageHeader) - count, &buf[count]);
-        }
-
-        // BodySize comes straight off the wire and readBuf is a fixed
-        // SPYSERVER_MAX_MESSAGE_BODY_SIZE allocation. Anything larger is a
-        // broken or hostile server: reading it would overrun the heap, and
-        // skipping it is not possible without trusting the same field.
-        const uint32_t bodySize = _this->receivedHeader.BodySize;
-        if (bodySize > SPYSERVER_MAX_MESSAGE_BODY_SIZE) {
-            flog::error("SpyServer: message body of {0} bytes exceeds the {1}-byte protocol limit, disconnecting",
-                        bodySize, (uint32_t)SPYSERVER_MAX_MESSAGE_BODY_SIZE);
-            _this->output->stopWriter();
-            _this->client->close();
-            return;
-        }
-
-        // An empty body is legal. readSize(0) returns 0, which must not be
-        // mistaken for a disconnect.
-        if (bodySize > 0) {
-            int size = _this->readSize((int)bodySize, _this->readBuf);
-            if (size <= 0) {
-                flog::error("SpyServer: disconnected");
+    void SpyServerClientClass::receiveLoop() {
+        while (isOpen()) {
+            SpyServerMessageHeader header{};
+            if (client->read(sizeof(header), reinterpret_cast<uint8_t*>(&header)) <= 0) {
+                fail(Failure::PeerClosed);
                 return;
             }
+            // BodySize comes from the peer and readBuf has a fixed capacity.
+            if (header.BodySize > SPYSERVER_MAX_MESSAGE_BODY_SIZE) {
+                fail(Failure::InvalidMessage);
+                return;
+            }
+            if (header.BodySize > 0 && client->read((int)header.BodySize, readBuf.get()) <= 0) {
+                fail(Failure::PeerClosed);
+                return;
+            }
+            handleMessage(header);
         }
+    }
 
-        //printf("MSG Proto: 0x%08X, MsgType: 0x%08X, StreamType: 0x%08X, Seq: 0x%08X, Size: %d\n", _this->receivedHeader.ProtocolID, _this->receivedHeader.MessageType, _this->receivedHeader.StreamType, _this->receivedHeader.SequenceNumber, _this->receivedHeader.BodySize);
-
-        int mtype = _this->receivedHeader.MessageType & 0xFFFF;
-        int mflags = (_this->receivedHeader.MessageType & 0xFFFF0000) >> 16;
+    void SpyServerClientClass::handleMessage(const SpyServerMessageHeader& header) {
+        const uint32_t bodySize = header.BodySize;
+        int mtype = header.MessageType & 0xFFFF;
+        int mflags = (header.MessageType & 0xFFFF0000) >> 16;
 
         // Publish sampCount samples in pieces no larger than the output stream
         // holds. A full 1 MiB 8-bit message is 524288 samples, more than a
         // stream on 32-bit Android (and twice what one did at 262144 anywhere).
         // convert(offset, n, dst) writes samples [offset, offset + n).
-        auto publish = [_this](int sampCount, auto convert) {
-            dsp::stream<dsp::complex_t>* out = _this->output;
-            for (int done = 0; done < sampCount;) {
+        auto publish = [this](int sampCount, auto convert) {
+            if (!m_acceptIq || !isOpen()) { return; }
+            std::lock_guard lock(m_iqMtx);
+            if (!m_acceptIq || !isOpen()) { return; }
+            dsp::stream<dsp::complex_t>* out = output;
+            m_lastMessageSamples = (std::min)(sampCount, out->capacity());
+            for (int done = 0; done < sampCount && m_acceptIq && isOpen();) {
                 const int n = (std::min)(sampCount - done, out->capacity());
                 convert(done, n, out->writeBuf);
+                m_position.fireBefore(m_samplesPublished.load() + n);
                 if (!out->swap(n)) { return; }
+                if (m_samplesPublished.fetch_add((uint64_t)n) == 0) { notifyProgress(); }
                 done += n;
             }
         };
 
+        expirePings();
+
         if (mtype == SPYSERVER_MSG_TYPE_DEVICE_INFO) {
             {
                 // A short body leaves the remaining fields zero instead of
-                // reading whatever an earlier message left in readBuf.
+                // reading bytes left over from an earlier message.
                 SpyServerDeviceInfo info{};
-                memcpy(&info, _this->readBuf, (std::min)((size_t)bodySize, sizeof(info)));
-                std::lock_guard lck(_this->deviceInfoMtx);
-                _this->devInfo = info;
-                _this->deviceInfoAvailable = true;
+                memcpy(&info, readBuf.get(), (std::min)((size_t)bodySize, sizeof(info)));
+                std::lock_guard lck(deviceInfoMtx);
+                if (deviceInfoAvailable) { return; }
+                devInfo = info;
+                deviceInfoAvailable = true;
             }
-            _this->deviceInfoCnd.notify_all();
+            deviceInfoCnd.notify_all();
+        }
+        else if (mtype == SPYSERVER_MSG_TYPE_CLIENT_SYNC) {
+            SpyServerClientSync sync{};
+            memcpy(&sync, readBuf.get(), (std::min)((size_t)bodySize, sizeof(sync)));
+            {
+                std::lock_guard lck(m_syncMtx);
+                m_sync = sync;
+                m_syncValid = true;
+            }
+            m_canControl = (sync.CanControl != 0);
+            m_syncCount.fetch_add(1);
+        }
+        else if (mtype == SPYSERVER_MSG_TYPE_PONG) {
+            handlePong();
+        }
+        else if (mtype == SPYSERVER_MSG_TYPE_UINT8_FFT) {
+            handleFft(readBuf.get(), (int)bodySize);
+        }
+        else if (mtype == SPYSERVER_MSG_TYPE_DINT4_FFT) {
+            if (!m_dint4Logged) {
+                m_dint4Logged = true;
+                flog::warn("SpyServer: DINT4 FFT frames are not supported, ignoring them");
+            }
         }
         else if (mtype == SPYSERVER_MSG_TYPE_UINT8_IQ) {
             const int sampCount = (int)(bodySize / (sizeof(uint8_t) * 2));
             const float gain = pow(10, (double)mflags / 20.0);
             const float scale = 1.0f / (gain * 128.0f);
-            const uint8_t* src = _this->readBuf;
+            const uint8_t* src = readBuf.get();
+            meterUInt8(src, (size_t)sampCount * 2);
             publish(sampCount, [src, scale](int offset, int n, dsp::complex_t* dst) {
                 const uint8_t* in = &src[2 * offset];
                 for (int i = 0; i < n; i++) {
@@ -185,32 +375,31 @@ namespace spyserver {
         else if (mtype == SPYSERVER_MSG_TYPE_INT16_IQ) {
             const int sampCount = (int)(bodySize / (sizeof(int16_t) * 2));
             const float gain = pow(10, (double)mflags / 20.0);
-            const int16_t* src = (const int16_t*)_this->readBuf;
+            const int16_t* src = (const int16_t*)readBuf.get();
+            meterInt16(src, (size_t)sampCount * 2);
             publish(sampCount, [src, gain](int offset, int n, dsp::complex_t* dst) {
                 volk_16i_s32f_convert_32f((float*)dst, &src[2 * offset], 32768.0 * gain, n * 2);
             });
         }
         else if (mtype == SPYSERVER_MSG_TYPE_INT24_IQ) {
-            flog::error("SpyServer: 24-bit IQ format not supported");
+            fail(Failure::UnsupportedIq);
             return;
         }
         else if (mtype == SPYSERVER_MSG_TYPE_FLOAT_IQ) {
             const int sampCount = (int)(bodySize / sizeof(dsp::complex_t));
             const float gain = pow(10, (double)mflags / 20.0);
-            const float* src = (const float*)_this->readBuf;
+            const float* src = (const float*)readBuf.get();
             publish(sampCount, [src, gain](int offset, int n, dsp::complex_t* dst) {
                 volk_32f_s32f_multiply_32f((float*)dst, &src[2 * offset], gain, n * 2);
             });
         }
-
-        _this->client->readAsync(sizeof(SpyServerMessageHeader), (uint8_t*)&_this->receivedHeader, dataHandler, _this);
     }
 
-    SpyServerClient connect(std::string host, uint16_t port, dsp::stream<dsp::complex_t>* out, int timeoutMS) {
-        net::Conn conn = net::connect(host, port, timeoutMS);
-        if (!conn) {
-            return NULL;
-        }
-        return SpyServerClient(new SpyServerClientClass(std::move(conn), out));
+    SpyServerClient connect(std::string host, uint16_t port, dsp::stream<dsp::complex_t>* out,
+                            int timeoutMS, bool viaProxy, bool publishIq,
+                            SpyServerClientClass::Callbacks callbacks) {
+        net::Conn conn = viaProxy ? net::proxy::connect(host, port, timeoutMS) : net::connect(host, port, timeoutMS);
+        if (!conn) { return nullptr; }
+        return std::make_unique<SpyServerClientClass>(std::move(conn), out, publishIq, std::move(callbacks));
     }
 }

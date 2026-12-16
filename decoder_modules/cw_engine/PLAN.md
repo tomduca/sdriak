@@ -13,9 +13,11 @@ course. It is the schedule; the reasoning lives in three companion documents:
   (tracks A, B, C).
 
 Step names below (P0.1, P2.3 …) are this plan's. Each step says which step
-of the companion documents it implements (K2, B1, C3 …). Nothing here is
-built yet, except the three experiment diffs of Phase 0.
+of the companion documents it implements (K2, B1, C3 …). §0 lists what is
+built, measures the gap to DeepCW's v2 narrow model and sets the order from
+here.
 
+- [0. The target: DeepCW v2 narrow](#0-the-target-deepcw-v2-narrow)
 - [1. Rules for every step](#1-rules-for-every-step)
 - [2. Where the losses are](#2-where-the-losses-are)
 - [3. Overview](#3-overview)
@@ -29,6 +31,391 @@ built yet, except the three experiment diffs of Phase 0.
 - [11. Effort and calendar](#11-effort-and-calendar)
 - [12. Risks](#12-risks)
 - [13. Not in the plan](#13-not-in-the-plan)
+
+---
+
+## 0. The target: DeepCW v2 narrow
+
+The goal is to come close to DeepCW's v2 narrow model (`dcw2n`, DeepCW.md),
+the small model e04 ships: about 0.5 s of CPU per 47 s over, five times
+v3. The bench (`experiments/cw_bench`) runs all decoders on the same overs
+behind the same channelizer; FADING_TRACKER.md §8 has the full tables.
+
+**Built since this plan was written:**
+
+| Step | What | Where | State |
+|---|---|---|---|
+| P2.1 (K2) | the gain tracker, one view on its evidence | `cw_gain_tracker.h`, `SKIM_V3_TRACK=1` | off by default; K2's pass criteria met |
+| P3.2 (part) | impulse repair on the wideband stream, repair weights to the decoders | `impulse_repair.h`, an option of `SkimChannelizer` | measured, no pipeline uses it yet |
+| P1.1 (part) | bench: Watterson paths, impulses, clipping, Class A, crowded band, drift, chirp, a second station in the channel | `cw_bench` | done |
+| — | the Bell (1977) decoder as a reference, envelope and coherent | `decode_bell`, BELL.md | bench only |
+
+**The gap to v2 narrow.** White noise, SNR500 for 10 % / 3 % payload CER:
+
+| WPM | v3 | v3 + K2 | `dcw2n` | K2's gap |
+|---|---|---|---|---|
+| 12 | −1.1 / −0.5 | −1.1 / −0.3 | −5.8 / −4.0 | 4.7 / 3.7 dB |
+| 25 | −0.6 / 0.0 | −0.7 / +0.6 | −3.7 / −1.7 | 3.0 / 2.3 dB |
+| 35 | +0.2 / +1.0 | −0.1 / +1.9 | −2.1 / −0.5 | 2.0 / 2.4 dB |
+
+Payload CER at 10 dB, 24 WPM:
+
+| | v3 | v3 + K2 | `dcw2n` |
+|---|---|---|---|
+| ITU good | 0.121 | 0.054 | 0.032 |
+| ITU poor | 0.459 | 0.147 | 0.125 |
+| ITU low latitude (10 Hz) | 0.635 | 0.191 | 0.272 |
+| flat 3 Hz | 0.560 | 0.203 | 0.200 |
+| two paths beating ±0.5 Hz | 0.621 | 0.442 | 0.397 |
+| a second station 30 Hz away, same level | 0.561 | 0.842 | 0.202 |
+| chirp 30 Hz / 20 ms, 6 dB | 0.020 | 0.043 | 0.000 |
+
+- **Fading is nearly closed.** K2 is level with v2 narrow at 10 dB on
+  ITU poor and flat 3 Hz, ahead at 10 Hz, ahead at 20 dB nearly
+  everywhere.
+- **What is left is weak-signal sensitivity**, 2–5 dB on white noise,
+  and **selectivity**: v2 narrow reads three 18.75 Hz bins, v3 a 60 Hz
+  low-pass, so a second station in the channel costs v3 far more.
+- **Impulses** behind the repair: v2 narrow 0.000–0.004, K2 up to 0.025.
+- **No false characters** on noise for either.
+
+**What could make up the weak-signal gap,** each with a measured or
+estimated size:
+
+| Source | Evidence | Size | Step |
+|---|---|---|---|
+| non-coherent evidence near threshold | `bell:coh` (a gain filter per survivor) against v3 on white noise | 1–3.5 dB at 12–25 WPM | K6 (S3) |
+| clock acquisition at slow speed | §2: the bootstrap learns a wrong dit at the cliff | up to 4.3 dB at 12 WPM, 2.0 at 18, 1.2 at 25 (not re-measured with K2) | P3.4, the hypothesis bank |
+| decision lag and max-product | DeepCW reads seconds of context both ways; v3 commits 4–8 dits back, best path only | unmeasured | P2.3 (forward-backward), a longer lag |
+| text prior | DeepCW was trained on text; v3 uses the dictionary only in its re-reads | unmeasured; the bench text is mostly random callsigns | P2.4, P3.5 |
+
+These overlap; S1 measured them (below).
+
+**S1: where the gap is.** White noise, SNR500 for 10 % / 3 % payload CER,
+20 overs a step (DeepCW 10), `--lead 2`; the oracles from the over's start
+(`oracle.h` `clock`, `freq`, the latter now also fixing v3's matched-filter
+carrier):
+
+| | 12 WPM | 25 WPM | 35 WPM |
+|---|---|---|---|
+| v3 | −1.08 / −0.16 | −0.39 / +0.27 | +0.86 / — |
+| v3, true clock and carrier | −1.15 / −0.70 | −0.93 / −0.01 | +0.27 / +1.11 |
+| K2 | −1.07 / −0.20 | −0.78 / +0.52 | −0.21 / +1.75 |
+| K2, true clock and carrier | −1.11 / −0.25 | −0.85 / +0.05 | −0.42 / +1.73 |
+| K2, true clock and carrier, B 0.05 Hz (near-known gain) | −1.18 / −1.00 | −1.07 / −0.39 | −0.86 / +0.36 |
+| K2, 20 Hz low-pass ahead of the sum | −1.15 / −0.30 | −0.52 / +0.91 | +0.56 / +3.28 |
+| v3, random groups | −1.05 / −0.12 | −0.40 / +0.45 | +1.57 / +3.55 |
+| DeepCW v2 narrow, the bench's text | −5.82 / −4.01 | −3.67 / −1.70 | −2.13 / −0.51 |
+| DeepCW v2 narrow, random groups | −5.89 / −4.01 | −3.19 / −1.47 | −2.09 / −0.41 |
+| DeepCW v1, random groups | | −3.32 / −1.67 | |
+| `bell:coh` (BELL.md, per-survivor gain) | −4.5 / −2.7 | −1.4 / +0.1 | +0.7 / +1.6 |
+
+- **The clock is not the gap.** The true clock and carrier gain K2 0.1–
+  0.2 dB at 10 % (v3 up to 0.6). The "up to 4.3 dB at 12 WPM" of §2 does
+  not hold on this bench now.
+- **Nor is a better-known gain under soft association.** With the true
+  carrier and clock and a near-static model, K2 gains 0.1 / 0.3 / 0.65 dB
+  at 10 % (0.8–1.4 dB at 3 %): its key-down weights stay uncertain near
+  threshold and V never shrinks. `bell:coh`, updating each survivor with
+  its own hard keying, is 3.4 dB ahead of K2 at 12 WPM, 0.6 at 25: the
+  coherence gain needs per-survivor beliefs (K6).
+- **DeepCW's text prior is small:** random groups cost v2 narrow 0.0–0.5
+  dB, v1 0.1 dB.
+- **The evidence window cannot simply widen.** A whole-dit sum breaks the
+  lattice (CER 0.26–0.36 at 0–4 dB: the sum stretches marks and shrinks
+  spaces by its own length, and the duration priors expect ½ dit); a
+  20 Hz low-pass gains 0.1 dB at 12 WPM and costs 0.3–0.8 dB above. DeepCW
+  reads 80 ms windows and has learned to see through the smearing; the
+  lattice would need an edge-aware likelihood to do the same.
+- **The budget, 25 WPM (K2 → v2 narrow, 2.9 dB):** clock and carrier
+  ≈ 0.1, a better gain under soft association ≈ 0.2, text ≈ 0.5, per-
+  survivor coherence ≈ 0.6 (`bell:coh` against K2); about 1.5 dB left in
+  the sequence model and the evidence's time resolution. At 12 WPM
+  per-survivor coherence is most of it (3.4 of 4.7 dB); at 35 WPM it is
+  none of it (`bell:coh` behind K2), and the gap (1.9 dB) is in time
+  resolution and keying edges (BELL.md: Bell's loss at 35 WPM is the
+  edges).
+
+**S4, first measurements** (K2, white noise, 20 overs a step, SNR500 for
+10 % / 3 % CER at 12 / 25 / 35 WPM; none of it is in the code):
+
+- **The decision lag is not it.** Commit lags of 8 / 4 (as now), 16 and 32
+  dits: within 0.2 dB of each other. Best-path decoding rarely revises
+  anything older than 8 dits.
+- **Nor the keying edges.** Raised-cosine edges of 1, 5 and 10 ms move K2
+  by at most 0.3 dB and DeepCW v2 narrow by 0.1 dB.
+- **Whole-element coherent evidence helps on a steady signal and breaks
+  under fading.** A mark scored by the coherent sum of its derotated
+  samples (ahead of the ½-dit sum) over its whole span, with the station's
+  mark power as the amplitude and the phase unknown,
+  −d·A²/σ² + ln I0(2A·|S|/σ²) in place of the per-sample sum: at 3 % CER
+  −0.46 / −0.14 / +1.11 dB against K2's −0.20 / +0.52 / +1.75 (0.3–0.7 dB),
+  at 10 % 0.0–0.2 dB, no false characters on noise. Under fading the
+  steady amplitude reads faded marks as noise: ITU poor at 20 dB 0.024 →
+  0.511, flat 3 Hz 0.018 → 0.664. The tracker's predicted amplitude in its
+  place recovers slow fading (ITU good 0.015) but not fast (ITU poor at
+  20 dB 0.121, flat 3 Hz 0.435) and loses the steady-signal gain (the
+  prediction is diluted near threshold); derotating by the tracker's phase,
+  averaging the two amplitudes, or taking the better of the segment and
+  per-sample scores all lose most of the gain and keep the fading loss;
+  capping the segment score lets marks merge across gaps. A Gaussian gain
+  with unknown amplitude (CN(0, P)) makes false marks cheap (a mark over
+  noise costs only ln(1 + d·SNR)).
+- **What it says.** Coherent combining over an element is worth up to
+  0.7 dB at 3 %, but only with a reliable amplitude, and a single phase
+  per element does not survive fast fading. It needs coherence-limited
+  blocks (several coherent sums per element where the gain moves,
+  combined with the tracked amplitude), which is K5.
+
+**The per-path decoder (R1–R6).** Coherent gain inside v3 needs a gain
+filter per path on per-sample observations; `bell:coh` (BELL.md) already is
+one. It is developed into the candidate for a v4 backend, each step
+measured against v3 + K2 and DeepCW v2 narrow:
+
+| Step | Work | State |
+|---|---|---|
+| R1 | v3's carrier detector as Bell's gate: text passes only while a carrier was seen within 4 s (`BellBackendConfig::gate`, bench `:gate`) | built: false characters on noise 97 → 0 an hour, nothing else moves |
+| R2 | v3's AFC ahead of the decimation (`coarse_afc`, `:cafc`); the station's spread measured and shared | the edge fixed (62.5 Hz 0.70 → 0.04) at a cost on centred tones (12 WPM 1 dB, 25 WPM 0.3 dB: the estimate's moves disturb every path's filter); holding, stepping, per-over, smoothed and a 250 Hz decoder all worse; off. The spread measured (`measure_spread`, `:mspread`): built, below |
+| R3 | observations at 250 Hz with correlated noise, an edge-aware model | not needed as planned: keying edges of 1–10 ms move Bell by ≤ 0.4 dB, and its threshold rises with the speed as the energy per dit falls (12 → 35 WPM: 4.9 dB against 4.6 dB of energy); DeepCW's rises only 3.7 dB, its context helps it at speed. 250 Hz as it stands breaks (25 WPM +2.2 dB) |
+| R4 | the beam: 25 / 50 / 100 paths (`BellConfig::paths`, `:paths<n>`) | built, below: 100 paths 0.2–0.8 dB better at 18–35 WPM, nothing at 12 |
+| R4b | a noise floor in the score at the path's predicted mark power over 1000 (`coh_floor_ratio`, `:floor1000`), as K2's | built: 60 dB 0.099 → 0.004, 20–40 dB ≤ 0.012, fading and weak signals unchanged |
+| R5 | impulses: repair weights, the sferic anomaly | done, below: the impulse term (ε 0.01, κ 100, scoring only) and the repair weights |
+| R6 | within 1.5 dB of `dcw2n` at 12–25 WPM, no false characters: a v4 backend | — |
+| R7 | the station's speed: the paths kept within ±15 % of an average of the posterior speed (`BellConfig::speed_lock`, `:slock`) | built, below: 12 WPM +0.65 dB (3 %: +1.0), 25–35 WPM unchanged |
+| R8 | the duration model's sharpness learned per station from the posterior's ended elements (`BellConfig::dur_learn`, `:dlearn`) | built, below: 10 % CER +0.1–0.2 dB, 3 % +0.3–0.7 dB; the bound's fixed 2x was worth 0.6 dB |
+
+Bell with the gate and the coarse AFC, white noise, SNR500 for 10 % / 3 %
+at 12 / 25 / 35 WPM, and fading at 10 dB (ITU poor, flat 3 Hz, beat):
+
+| | 12 | 25 | 35 | ITU poor | flat 3 Hz | beat |
+|---|---|---|---|---|---|---|
+| one spread (0.5 Hz) | −3.79 / −2.02 | −1.28 / −0.32 | +1.14 / +2.44 | 0.237 | 0.641 | 0.596 |
+| the bank {0.3, 1, 3} Hz | −2.08 / +1.56 | −0.37 / +1.25 | +1.61 / — | 0.143 | 0.123 | 0.257 |
+| v3 + K2 + K3 | −1.11 / −0.49 | −0.82 / −0.02 | −0.18 / +1.30 | 0.152 | 0.202 | 0.435 |
+
+One spread wins on a steady signal, the bank under fast fading. The
+spread measured on the station and shared by its paths (`:mspread`: K3's
+estimator on the runs the decoder holds key-down with P > 0.9, 1.3 × the
+measured spread, at least 0.3 Hz), with the gate and without the coarse
+AFC:
+
+| | 12 | 25 | 35 | ITU poor | flat 3 Hz | beat | 10 Hz |
+|---|---|---|---|---|---|---|---|
+| one spread (0.5 Hz) | −4.28 / −3.16 | −1.45 / −0.28 | +0.47 / +1.66 | 0.226 | 0.628 | 0.606 | 0.715 |
+| measured spread | −4.56 / −3.24 | −1.48 / −0.39 | +0.38 / +1.54 | 0.138 | 0.287 | 0.366 | 0.548 |
+| DeepCW v2 narrow | −5.82 / −4.01 | −3.67 / −1.70 | −2.13 / −0.51 | 0.125 | 0.200 | 0.397 | 0.272 |
+
+- 1.3 / 2.2 / 2.5 dB from `dcw2n` at 12 / 25 / 35 WPM: R6's bar is met at
+  12 WPM; the gap grows with the speed (R3).
+- Slow and moderate fading as the bank or better; fast fading weaker (the
+  estimator reads 3 Hz as about 0.8 Hz; 10 Hz is beyond the per-sample
+  filters); no false characters on noise.
+- Strong stations: 0.099 at 60 dB (one spread 0.718), fixed by R4b.
+
+With R4b and the beam (gate, measured spread, floor 1000), white noise,
+SNR500 for 10 % / 3 %:
+
+| paths | 12 | 18 | 25 | 35 | CPU per 27 s over |
+|---|---|---|---|---|---|
+| 25 | −4.56 / −3.24 | −3.23 / −1.97 | −1.48 / −0.39 | +0.38 / +1.54 | 0.16 s |
+| 50 | −4.40 / −2.63 | | −1.66 / −0.37 | | 0.30 s |
+| 100 | −4.37 / −2.91 | −3.41 / −2.04 | −2.09 / −0.41 | −0.43 / +0.99 | 0.60 s |
+| `dcw2n` | −5.82 / −4.01 | about −4.3 | −3.67 / −1.70 | −2.13 / −0.51 | |
+
+v3 takes 0.08 s, the channelizer included. 100 paths are within 1.5–1.7 dB
+of `dcw2n` at 12–35 WPM; fading at 10 dB as with 25 (ITU poor 0.123, flat
+3 Hz 0.291, beat 0.359); no false characters on noise.
+
+**R5, impulses** (behind the repair, 25 WPM, 3 / 6 / 10 dB, 100 paths).
+Without an impulse term Bell reads what the repair leaves of an impulse
+as an extra element (`#`, `*..--.*`: codes with dits inserted), more so
+the stronger the station, as a stronger gain explains a spike better
+than the unit noise: sferics 0.063 / 0.109 / 0.126. With BellConfig's
+impulse term in the score only (`:imp<ε>:kappa<κ>:impscore`) and the
+repair weights (`:repw`):
+
+| ε / κ | sferics 6 / 10 dB | crashes 6 / 10 dB | 25 WPM 10 % / 3 % | ITU poor 10 / 20 dB |
+|---|---|---|---|---|
+| none | 0.096 / 0.118 | 0.037 / 0.034 | −2.09 / −0.41 | 0.123 / 0.014 |
+| 0.05 / 30 | 0.005 / 0.022 | 0.006 / 0.009 | −1.73 / −0.29 | 0.117 / 0.024 |
+| 0.01 / 100 | 0.010 / 0.014 | 0.008 / 0.014 | −2.05 / −0.34 | 0.106 / 0.016 |
+
+**Bounds on the R-series' structure** (white noise, SNR500 for 10 % / 3 %,
+20 overs a step; the bench keys with ±3 % jitter):
+
+| | 12 WPM | 25 WPM | 35 WPM |
+|---|---|---|---|
+| R-series | −4.35 / −2.68 | −2.05 / −0.34 | −0.38 / +1.26 |
+| speed known to ±10 % (`:wpm<lo>-<hi>`) | −4.84 / −2.69 | −1.92 / −0.07 | −0.39 / — |
+| duration model 2x sharper (`:dsharp2`) | −4.61 / −3.23 | −2.07 / −1.05 | −0.61 / +1.08 |
+| … 3x sharper | −4.90 / −3.34 | −1.81 / −0.47 | −0.17 / +1.68 |
+| decision delay 2 s (`:delay400`) | −4.51 / −3.36 | −2.03 / −0.21 | −0.38 / +1.03 |
+| … 3 s | −4.65 / −3.41 | −2.03 / −0.23 | −0.38 / +0.99 |
+| 200 paths | −4.26 / −3.10 | −2.03 / −0.28 | −0.51 / +1.18 |
+| frequency known (`:ofreq`) | −4.31 / −2.56 | −2.04 / −0.34 | −0.33 / +1.26 |
+| frequency and gain known (`:ogain`) | −4.63 / −1.50 | −2.39 / −1.18 | −1.00 / +0.63 |
+| every channel sample, 250 Hz (`:rate250`) | −3.45 / −0.53 | +0.16 / — | — / — |
+| DeepCW v2 narrow | −5.82 / −4.01 | −3.67 / −1.70 | −2.13 / −0.51 |
+
+- None of them holds the 1.5 dB. The speed, known to ±10 %, gains 0.5 dB
+  at 12 WPM and nothing above; a 2x sharper duration model 0.0–0.3 dB at
+  10 % and up to 0.7 dB at 3 % on keying this regular (a real fist needs
+  it learned per station, as v3's); a longer decision 0.2–0.3 dB at
+  12 WPM; the beam is saturated at 100 paths.
+- Bell's paths started at the listing's 10–50 WPM even with a narrower
+  speed range, and with a range that excluded them decoded nothing; they
+  start inside the range now.
+- The oracles (`:ofreq`, `:ogain`; the bench hands the channel the target
+  alone through a second filter bank, SkimDecodeChannel::set_reference):
+  the frequency known gains nothing; the frequency and the complex gain
+  known (every path scores the exact likelihood, zero variance) 0.3 dB at
+  12 and 25 WPM, 0.6 dB at 35. The front end holds at most that much of
+  the gap; about 1.2 dB is in the lattice and what DeepCW reads beyond
+  the elements (its context, about 0.5 dB of text prior at 25 WPM by S1).
+  With the gain known, 12 WPM keeps an error floor of about 2.5 % up to
+  +1 dB, so its 3 % point is worse than the R-series': the lattice's own
+  errors.
+- Random text (`--text random`, the same table's form) takes away what
+  DeepCW knows of QSO text:
+
+  | | 12 WPM | 25 WPM | 35 WPM |
+  |---|---|---|---|
+  | R-series | −4.26 / −3.14 | −2.15 / −0.58 | −0.37 / +0.92 |
+  | gain known | −4.69 / −3.27 | −2.50 / −1.30 | −0.92 / +0.32 |
+  | … and the speed to ±10 % | −5.36 / −4.14 | −2.51 / −1.08 | −0.93 / +0.49 |
+  | … and durations 2x sharper | −6.00 / −4.50 | −3.12 / −1.42 | −1.55 / −0.10 |
+  | DeepCW v2 narrow | −6.19 / −4.35 | −3.23 / −1.78 | −1.85 / −0.31 |
+
+  DeepCW's text prior is 0.3–0.4 dB at 25 and 35 WPM, none at 12 (the
+  two texts' characters differ, so loosely). With the gain, the speed
+  and sharp durations given, Bell is within 0.1–0.3 dB of DeepCW at every
+  speed and past it at 3 % at 12 WPM. The gap is, at 10 % CER: the gain
+  filters 0.35–0.55 dB, the speed 0.7 dB at 12 WPM (none faster), the
+  duration model 0.6 dB at every speed. The bench keys with ±3 % jitter;
+  DeepCW reads a fist's timing from its 8 s of context, so the fair
+  equivalent is the speed and the durations' spread learned per station,
+  not fixed.
+- **R7, the station's speed** (`:slock`). A slow average (4 s) of the
+  posterior speed over the samples held key-down with P > 0.9, after
+  0.5 s of them; after 2 s more the paths' speeds stay within ±15 % of
+  it, and a step past the lock's limit lands on it (dropped, as SPDTR
+  drops a step past the listing's limits, it leaves an error floor of 3 %
+  at 35 WPM on any narrow range, static or locked). Acquired only while
+  the posterior's relative spread about the average is under 0.08: on a
+  weak station it wanders (0.1–0.6) and reads a 35 WPM station at
+  8–22 WPM. Released after 1.5 s without a sure key-down sample (the gap
+  between overs), or when the sure runs' average log distance from 1 or
+  3 locked dits passes 0.38 (a speed change within an over: held in the
+  range, the posterior reads it as a consistent text at the locked speed
+  and never presses on a limit).
+
+  | SNR500, 10 % / 3 % | 12 WPM | 25 WPM | 35 WPM | 12 WPM, ±10 % jitter | 12 WPM, random text |
+  |---|---|---|---|---|---|
+  | R-series | −4.35 / −2.68 | −2.05 / −0.34 | −0.38 / +1.26 | −4.41 / −1.65 | −4.26 / −3.14 |
+  | + the speed lock | −4.99 / −3.69 | −2.04 / −0.37 | −0.37 / +1.21 | −4.82 / −3.38 | −4.72 / −3.48 |
+
+  Payload CER at 0 / 6 / 15 dB, the text's second half at another speed
+  after 2 s (bench `--wpm-step`): 25 → 15 0.017 / 0.004 / 0.005, 15 → 25
+  0.022 / 0.002 / 0.004, 12 → 30 0.024 / 0.005 / 0.002, 35 → 18 0.068 /
+  0.004 / 0.010, 20 → 28 0.032 / 0.004 / 0.000 (without the lock 0.002–
+  0.046). ITU poor at 24 WPM 0.493 / 0.100 / 0.017 at 0 / 10 / 20 dB
+  (without 0.498 / 0.100 / 0.017), ITU good 0.297 / 0.035 / 0.007 (0.307
+  / 0.042 / 0.009); no false characters on noise.
+- **R8, the station's timing** (`:slock:dlearn`). While the speed lock
+  holds, each sample's nodes where an element or a space under a word
+  space ends carry the ended element's distance from its nominal length
+  at the path's own speed; the mass-weighted average (about 20 elements)
+  is XTRANS's Laplace scale, and the sharpness 1/3 dit over it, 1–3x.
+  The same distance measured on the runs P(key down) holds over 0.5 does
+  as well on steady keying but 0.4 dB worse at 3 % with ±15 % jitter;
+  near the thresholds both read 1.4–1.8x, the timing as uncertain as
+  that, so the fixed 2x bound's 0.6 dB is not reached. The sharper model
+  does not run away on loose keying.
+
+  | SNR500, 10 % / 3 % | 12 WPM | 25 WPM | 35 WPM |
+  |---|---|---|---|
+  | R7 | −4.99 / −3.69 | −2.04 / −0.37 | −0.37 / +1.21 |
+  | R7 + R8 | −5.11 / −4.12 | −2.13 / −0.88 | −0.46 / +0.91 |
+  | R7, random text | −4.72 / −3.48 | −2.08 / −0.74 | −0.37 / +0.92 |
+  | R7 + R8, random text | −4.82 / −3.52 | −2.30 / −1.04 | −0.50 / +0.73 |
+  | DeepCW v2 narrow | −5.82 / −4.01 | −3.67 / −1.70 | −2.13 / −0.51 |
+  | DeepCW v2 narrow, random text | −6.19 / −4.35 | −3.23 / −1.78 | −1.85 / −0.31 |
+
+  Looser keying: ±10 % jitter at 12 WPM −5.03 / −3.61 (R7 −4.82 /
+  −3.38), at 25 WPM −2.16 / −0.70 (−1.94 / −0.38); ±15 % at 25 WPM
+  −2.12 / −1.07 (−1.97 / +0.04). ITU poor at 24 WPM 0.492 / 0.090 /
+  0.015 at 0 / 10 / 20 dB (R7 0.493 / 0.100 / 0.017). The gap to
+  DeepCW, 10 % CER: 0.7 / 1.5 / 1.7 dB on QSO text, 1.4 / 0.9 / 1.4 dB
+  on random text.
+- **The gain filters with R7 + R8.** The gain known (`:ogain`) is worth
+  0.26 dB at 25 WPM and 0.54 dB at 35, nothing at 12. A smoother cannot
+  take it: the product of a linear Gaussian filter's one-step predictive
+  likelihoods is the path's exact joint likelihood. Nor does more memory:
+  on white noise the measured spread sits at the estimator's clamp
+  (0.2 Hz, 0.26 Hz to the paths), and a fixed spread lower than that is
+  worse, with the frequency known as well (SNR500 for 10 % at 25 / 35
+  WPM: 0.3 Hz −2.19 / −0.32, 0.1 Hz −2.01 / −0.05, 0.03 Hz −0.99 /
+  +1.53). The remainder is what estimating the gain costs; the front end
+  is left as it is.
+- The decimation is not what costs at speed: every channel sample
+  (250 Hz) does worse, more so the faster (an error floor of 5 % at
+  25 WPM and 15 % at 35, +2 dB), and neither 200 paths nor dropping the
+  impulse term moves it; the fold costs at most a fixed fraction of a
+  dB. The channel's edge (below) needs the station centred before any
+  narrowing, not a filter on the channel.
+
+CPU per 27 s over (one thread, bench and channelizer subtracted): v3
+0.05 s, the R-series 0.73 s with 100 paths and 0.12 s with 25, DeepCW v2
+narrow 0.39 s, v2 wide 3.0 s, v1 9.4 s (BELL.md, "The R-series
+configuration", has the full tables).
+
+ε 0.01 / κ 100 is the setting: sferics level with v3 + K2 + K3 (0.002 /
+0.019), crashes better, the clean ladder and fading unchanged. 10 pulses
+a second, ignition and Class A at 0.000–0.012 (with ε 0.05).
+
+**The spread's calibration.** On the decoder's sure marks the estimator
+reads (10 / 20 dB) 0.20 with no fading, 0.23 at 0.1 Hz, 0.25–0.29 at
+0.3, 0.67–0.72 at 1, 0.94–1.14 at 2, 1.18–1.68 at 3, 1.06–1.35 at 5,
+1.30–2.20 at 10: a faded stretch is not a sure mark. The paths take 1.3x
+the measured spread under 0.5 Hz (at least 0.3 Hz) and 2.5x as steep
+above. With 100 paths, the impulse term and the repair weights, payload
+CER at 10 / 20 dB (`dcw2n` in brackets): ITU good 0.042 / 0.009 (0.032 /
+0.011), ITU poor 0.100 / 0.017 (0.125 / 0.047), flat 3 Hz 0.235 / 0.059
+(0.200 / 0.111), beat 0.289 / 0.058 (0.397 / 0.258), 10 Hz 0.479 / 0.247
+(0.272 / 0.241); white noise at 10 % −4.35 / −2.05 / −0.38 dB at 12 / 25
+/ 35 WPM, unchanged.
+
+**The order from here.** It replaces §3's order for the steps it names;
+each step keeps its pass criteria and its switch, byte-identical when off.
+
+| Step | Work | Pass / decides | Effort |
+|---|---|---|---|
+| S0 | **Input level and amplitude, all decoders.** Strong signals, SNR500 20–60 dB, steady and under 1 Hz fading, are measured: DeepCW v1 and v2 narrow lose nothing (0.000 steady, 0.014 / 0.044 fading) although v2 narrow's 8-bit input clips about 30 dB over the per-bin noise (v2 wide's about 47 dB; v1 is not quantised); K2 broke (0.34 at 30 dB, 0.83–0.89 at 40–60) until its score got a noise floor at the predicted mark power over 1000 (now 0.012–0.018 steady, 0.002–0.010 fading; FADING_TRACKER.md §8). The absolute input scale (±40 dB) changes no decoder's output at all; level steps of the target (−10, +20 dB) and of the noise (±10 dB) mid-over cost none of them more than 0.02. A receiver AGC pumped by a 60 dB station elsewhere in the band (instant attack, the target's SNR unchanged) costs all of them, the Bayesian ones most: decay 200 ms, at 10 / 20 dB, v3 0.350 / 0.189, K2 0.213 / 0.107, DeepCW v1 0.076 / 0.068, v2 narrow 0.082 / 0.058; decay 1 s v3 0.076 / 0.048, K2 0.080 / 0.042, v1 0.080 / 0.078, v2 narrow 0.012 / 0.010. The decoders' noise estimates follow the level too slowly; v2 narrow's 8 s windows rescale best | whether DeepCW's lead holds at real band levels, and what any decoder needs from the front end (scaling, AGC rules) | 1–2 days |
+| S1 | **Gap attribution** (P1.2, narrowed): on the white-noise ladder at 12 / 25 / 35 WPM, v3 + K2 with the true clock (`oracle.h` `clock`), with the true complex gain in the tracker, and with both; DeepCW on random-letter text against the bench's text | a dB budget: clock, coherence, the rest; it orders S2–S5 | 3–5 days |
+| S2 | **K3, the spread and the frequency offset per station** (P3.1; built, `SKIM_V3_SPREAD=1`, FADING_TRACKER.md §8: the 3 % thresholds 0.3–0.5 dB better, the rest level with K2; chirp and beating not met): B measured from committed marks and shared by the station's hypotheses, δf tracked so B can come down from 1 Hz | the 3 % gap on white noise closed (K2 at B = 0.5 Hz already matches v3); chirp 30 Hz / 20 ms at 6 dB ≤ v3; beating ±0.5 Hz at 10 dB < 0.40; slow fading not worse | 1–2 weeks |
+| S3 | **K6, a gain estimate per lattice node** (per-survivor processing; tried in v3's lattice and left out, FADING_TRACKER.md §8: the gain either fits the noise inside a false mark or cannot follow a fade; retry after S4, on per-sample observations as `bell:coh`): each node carries (µ, V) from its best predecessor and updates it with its own hypothesis's keying; K2's soft estimate seeds new paths | white noise within 1.5 dB of `dcw2n` at 12–25 WPM (at least 1.5 dB over K2); CPU per channel measured; fading not worse | 2–3 weeks |
+| S3b | **K5, coherence-limited blocks** (tried and left out, FADING_TRACKER.md §8: no amplitude both reliable near threshold and following a fade) | — | — |
+| S4 | **The lattice and the edges** (S1: the clock bound is 0.1–0.6 dB, so the hypothesis bank P3.4 waits): an edge-aware likelihood (the keying edge and the matched filter's ramps modelled, so the evidence can use a longer, narrower window without stretching marks), and the forward-backward pass with a longer lag (P2.3) | at 25–35 WPM within 1 dB of `dcw2n`; no false characters on noise | 3–5 weeks |
+| S5 | **K4, the smoother at commit**: σ², P, B and δf from committed stretches; the state restarted from the smoothed estimate | dense impulse trains without the repair at least v3's (ignition 50/s at 10 dB ≤ 0.02); feeds S2 | 1 week |
+| S6 | **Selectivity**: the matched filter's low-pass tied to the tracked carrier and narrowed with it; a second carrier in the channel tracked or rejected | second station at 30 Hz, same level ≤ 0.30; offsets to 62.5 Hz unchanged | 1–2 weeks |
+
+**Alongside:**
+
+- **K2 into v3's default**, with the repair in front, once S2 closes the
+  3 % gap: it already halves to quarters v3's fading errors at no cost
+  worth measuring.
+- **DeepCW v2 narrow as an option** where the CPU allows: it is the best
+  decoder on the bench today, and the classical one stays the fallback for
+  a full band.
+
+**Decision points.**
+
+| Point | After | Question | If yes | If no |
+|---|---|---|---|---|
+| T0 | S0 | does any decoder lose copy at real band levels (above 30 dB, level steps, AGC)? | fix in the front end first (scaling, the noise estimate) | the comparison stands |
+| T1 | S1 | does the clock bound exceed the coherence bound? | the bank (P3.4) before S3 | S3 first. **Answered: no** (clock 0.1–0.6 dB; per-survivor coherence up to 3.4 dB at 12 WPM). S3 (K6) next, then S4 (edges, lattice), S2 alongside |
+| T2 | S3 | is K6 within 1.5 dB of `dcw2n` at 12–25 WPM? | S4 and S6 for the rest | the gap is not in the evidence: measure DeepCW's text prior and context (S1's second half) before more Bayesian work |
+| T3 | S2–S6 | within 1 dB of `dcw2n` on white noise, at or under it on the fading and selectivity tables, at under twice v3's CPU? | v4 preset | the hybrid: DeepCW where the CPU allows |
 
 ---
 
@@ -70,8 +457,8 @@ order of the plan.
 
 | Loss | Size | Cause | Addressed by |
 |---|---|---|---|
-| Fading | 9 dB behind CW Skimmer at 0.1 Hz Doppler, over 10 dB at 1 Hz; 15 % CER floor at +20 dB | no amplitude tracker follows a fade; σ1² held 2 s, µ_mark 0.35 s | P0.1 (part), P2.1 |
-| Impulses | 3/s at 40 dB: CER 1.2 → 32 %; 10/s: 250 false characters per hour | no impulse model at all | P1.5 (part), P3.2 |
+| Fading | 9 dB behind CW Skimmer at 0.1 Hz Doppler, over 10 dB at 1 Hz; 15 % CER floor at +20 dB | no amplitude tracker follows a fade; σ1² held 2 s, µ_mark 0.35 s | P0.1 (part), P2.1: built (K2, §0), ITU poor at 10 dB 0.46 → 0.15 |
+| Impulses | 3/s at 40 dB: CER 1.2 → 32 %; 10/s: 250 false characters per hour | no impulse model at all | P1.5 (part), P3.2: the repair built (§0), sferics at 6 dB 0.755 → 0.030 |
 | Clock acquisition at slow speed | up to 4.3 dB at 12 WPM, 2.0 at 18, 1.2 at 25 | the bootstrap learns a wrong dit at the cliff | P3.4 |
 | The weak-view pause rule | 0.9 dB at 18 WPM | judged on the 45 Hz envelope, not on the matched path | P0.6 |
 | Channel start | 35 WPM: 9 % CER floor at any SNR | zero-history channelizer output, squelch opens on noise | P0.2, P0.3 |
@@ -84,7 +471,8 @@ order of the plan.
 
 ## 3. Overview
 
-Five phases. From Phase 2 on, two lines run side by side: the **main line**
+§0 sets the order from here for the steps it names (S0–S6); the phases
+below keep the rest. Five phases. From Phase 2 on, two lines run side by side: the **main line**
 improves the evidence, and the **side line** builds the Bayesian structure
 (priors, the forward algorithm, the language model) so that it is ready, and
 byte-identical, when the evidence settles. The side line is built and

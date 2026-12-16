@@ -1,8 +1,20 @@
 #pragma once
 #include <vector>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <stdint.h>
+#if __has_include(<fmt/base.h>)
+#include <fmt/base.h>
+#else
+// {fmt} before 11 (distro packages) declares the same API in core.h.
+#include <fmt/core.h>
+#endif
 
+// Log lines use {fmt} replacement fields: {}, {0}, {:.2f}, {1:>8}, ...
+// C++17 checks the fields when the string is wrapped in FMT_STRING (from
+// <fmt/format.h>); otherwise a malformed format string is reported in the
+// log line itself instead of throwing.
 namespace flog {
     enum Type {
         TYPE_DEBUG,
@@ -12,63 +24,81 @@ namespace flog {
         _TYPE_COUNT
     };
 
-    // IO functions
-    void __log__(Type type, const char* fmt, const std::vector<std::string>& args);
+    // Formats a message. A format error yields the raw format string followed
+    // by the error, so a bad log call never throws.
+    std::string vformatMessage(fmt::string_view format, fmt::format_args args);
 
-    // Conversion functions
-    inline std::string __toString__(bool value) { return value ? "true" : "false"; }
-    inline std::string __toString__(char value) { return std::string("") + value; }
-    std::string __toString__(const void* value);
-    template <class T>
-    std::string __toString__(const T& value) {
-        if constexpr (std::is_arithmetic<T>::value) {
-            return std::to_string(value);
-        } else if constexpr (std::is_same<T, std::string>::value) {
-            return value;
-        } else if constexpr (std::is_same_v<T, char*> || std::is_same_v<T, const char*>) {
-            return value ? std::string(value) : std::string();
-        } else {
-            static_assert(sizeof(T) == 0, "No __toString__ conversion available for this type");
+    // Formats and writes one log line.
+    void vlog(Type type, fmt::string_view format, fmt::format_args args);
+
+    // Writes one already formatted log line.
+    void write(Type type, std::string_view message);
+
+    namespace detail {
+        // {fmt} rejects a null C string; the log prints it as empty.
+        inline fmt::string_view arg(const char* value) { return value ? fmt::string_view(value) : fmt::string_view(); }
+        inline fmt::string_view arg(char* value) { return arg(static_cast<const char*>(value)); }
+        template <typename T>
+        inline const T& arg(const T& value) { return value; }
+
+        template <typename... Args>
+        using MappedFormatString =
+            fmt::format_string<decltype(::flog::detail::arg(std::declval<const Args&>()))...>;
+
+        // The checked format string's text. {fmt} 9 and later expose it as
+        // get() and deprecate the implicit conversion (12.2); {fmt} 8 only
+        // has the conversion.
+        template <typename S>
+        constexpr auto view(const S& format, int) -> decltype(fmt::string_view(format.get())) { return format.get(); }
+        template <typename S>
+        constexpr fmt::string_view view(const S& format, long) { return format; }
+        template <typename S>
+        constexpr fmt::string_view view(const S& format) { return view(format, 0); }
+
+        template <typename... Args>
+        inline std::string formatMapped(fmt::string_view format, const Args&... args) {
+            return vformatMessage(format, fmt::make_format_args(args...));
+        }
+
+        template <typename... Args>
+        inline void logMapped(Type type, fmt::string_view format, const Args&... args) {
+            vlog(type, format, fmt::make_format_args(args...));
         }
     }
 
-    // Utility to generate a list from arguments
-    inline void __genArgList__(std::vector<std::string>& args) {}
-    template <typename First, typename... Others>
-    inline void __genArgList__(std::vector<std::string>& args, First first, Others... others) {
-        // Add argument
-        args.push_back(__toString__(first));
-
-        // Recursive call that will be unrolled since the function is inline
-        __genArgList__(args, others...);
+    template <typename... Args>
+    inline std::string formatMessage(detail::MappedFormatString<Args...> format, const Args&... args) {
+        return detail::formatMapped(detail::view(format), detail::arg(args)...);
     }
 
     // Logging functions
     template <typename... Args>
-    void log(Type type, const char* fmt, Args... args) {
-        std::vector<std::string> _args;
-        _args.reserve(sizeof...(args));
-        __genArgList__(_args, args...);
-        __log__(type, fmt, _args);
+    inline void log(Type type, detail::MappedFormatString<Args...> format, const Args&... args) {
+        detail::logMapped(type, detail::view(format), detail::arg(args)...);
     }
 
     template <typename... Args>
-    inline void debug(const char* fmt, Args... args) {
-        log(TYPE_DEBUG, fmt, args...);
+    inline void debug(detail::MappedFormatString<Args...> format, const Args&... args) {
+        detail::logMapped(TYPE_DEBUG, detail::view(format), detail::arg(args)...);
     }
 
     template <typename... Args>
-    inline void info(const char* fmt, Args... args) {
-        log(TYPE_INFO, fmt, args...);
+    inline void info(detail::MappedFormatString<Args...> format, const Args&... args) {
+        detail::logMapped(TYPE_INFO, detail::view(format), detail::arg(args)...);
     }
 
     template <typename... Args>
-    inline void warn(const char* fmt, Args... args) {
-        log(TYPE_WARNING, fmt, args...);
+    inline void warn(detail::MappedFormatString<Args...> format, const Args&... args) {
+        detail::logMapped(TYPE_WARNING, detail::view(format), detail::arg(args)...);
     }
 
     template <typename... Args>
-    inline void error(const char* fmt, Args... args) {
-        log(TYPE_ERROR, fmt, args...);
+    inline void error(detail::MappedFormatString<Args...> format, const Args&... args) {
+        detail::logMapped(TYPE_ERROR, detail::view(format), detail::arg(args)...);
     }
+
+    // Entry points called by plugins built against the logger's earlier
+    // string-list interface. The arguments arrive already converted to text.
+    void __log__(Type type, const char* fmt, const std::vector<std::string>& args);
+    std::string __toString__(const void* value);
 }

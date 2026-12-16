@@ -43,6 +43,7 @@ option(OPT_BUILD_KCSDR_SOURCE "Build KCSDR Source Module (Dependencies: libkcsdr
 option(OPT_BUILD_KIWISDR_SOURCE "Build KiwiSDR WebSDR Source Module (no dependencies required)" ON)
 option(OPT_BUILD_LIMESDR_SOURCE "Build LimeSDR Source Module (Dependencies: liblimesuite)" OFF)
 option(OPT_BUILD_NETWORK_SOURCE "Build Network Source Module (no dependencies required)" ON)
+option(OPT_BUILD_OPENWEBRX_SOURCE "Build OpenWebRX+ Source Module (no dependencies required)" ON)
 option(OPT_BUILD_PERSEUS_SOURCE "Build Perseus Source Module (Dependencies: libperseus-sdr)" OFF)
 option(OPT_BUILD_PLUTOSDR_SOURCE "Build PlutoSDR Source Module (Dependencies: libiio, libad9361)" ON)
 option(OPT_BUILD_QMX_SOURCE "Build direct QMX USB Source Module (Dependencies: rtaudio or aaudio)" ON)
@@ -54,10 +55,12 @@ option(OPT_BUILD_RTL_TCP_SOURCE "Build RTL-TCP Source Module (no dependencies re
 option(OPT_BUILD_SDDC_SOURCE "Build SDDC Source Module (Dependencies: libusb)" OFF)
 option(OPT_BUILD_SDRIAK_SERVER_SOURCE "Build SDRIAK Server Source Module (no dependencies required)" ON)
 option(OPT_BUILD_SDRPLAY_SOURCE "Build SDRplay Source Module (Dependencies: libsdrplay)" OFF)
+option(OPT_BUILD_MIRISDR_SOURCE "Build the direct-USB MiriSDR and SDRplay source (Dependencies: libmirisdr-6)" ${OPT_BUILD_AIRSPY_SOURCE})
 option(OPT_BUILD_SOAPY_SOURCE "Build SoapySDR Source Module (Dependencies: soapysdr)" OFF)
 option(OPT_BUILD_SPECTRAN_SOURCE "Build Spectran Source Module (Dependencies: Aaronia RTSA Suite)" OFF)
 option(OPT_BUILD_SPECTRAN_HTTP_SOURCE "Build Spectran HTTP Source Module (no dependencies required)" ON)
 option(OPT_BUILD_SPYSERVER_SOURCE "Build SpyServer Source Module (no dependencies required)" ON)
+option(OPT_BUILD_UBERSDR_SOURCE "Build UberSDR Source Module (no dependencies required)" ON)
 option(OPT_BUILD_USRP_SOURCE "Build USRP Source Module (libuhd)" OFF)
 
 # Sinks
@@ -74,7 +77,8 @@ option(OPT_BUILD_PORTAUDIO_SINK "Build PortAudio Sink Module (Dependencies: port
 # Decoders
 option(OPT_BUILD_ATV_DECODER "Build ATV decoder (no dependencies required)" ON)
 option(OPT_BUILD_CW_ENGINE "Build the CW skimmer engine library the CW decoder modules link (no dependencies required)" ON)
-option(OPT_BUILD_DAB_DECODER "Build the DAB/DAB+ decoder (no dependencies required)" OFF)
+cmake_dependent_option(OPT_BUILD_CW_DEEPCW "Build the CW engine's DeepCW neural decoders, v1 and v2 (ONNX Runtime, loaded at run time; the models are not bundled)" OFF "OPT_BUILD_CW_ENGINE" OFF)
+option(OPT_BUILD_DAB_DECODER "Build the DAB/DAB+ decoder" ON)
 option(OPT_BUILD_FALCON9_DECODER "Build the falcon9 live decoder (Dependencies: ffplay)" OFF)
 option(OPT_BUILD_KG_SSTV_DECODER "Build the KG SSTV (KG-STV) decoder module (no dependencies required)" OFF)
 option(OPT_BUILD_M17_DECODER "Build the M17 decoder module (Dependencies: codec2)" OFF)
@@ -140,6 +144,10 @@ else ()
     message(STATUS "Effective dependency roots (auto): ${_sdrpp_dep_root_packages_effective}")
 endif ()
 
+# Load the dependency policy before bootstrapping so it can also key the
+# dependency cache on platform package availability.
+include(${CMAKE_SOURCE_DIR}/cmake/sdrpp_find_dep.cmake)
+
 if (OPT_BUILD_DEPS)
     include(${CMAKE_CURRENT_SOURCE_DIR}/deps/autobuild.cmake)
 endif ()
@@ -190,11 +198,6 @@ if (ANDROID)
     set(CMAKE_C_STANDARD_REQUIRED ON)
 endif ()
 
-# Provide sdrpp_link_dep() helper to all module subdirectories. Try Config.cmake
-# first, fall back to pkg-config — keeps Linux apt/dpkg flow working while
-# letting Windows resolve via our deps install prefix.
-include(${CMAKE_SOURCE_DIR}/cmake/sdrpp_find_dep.cmake)
-
 # Debug menu: off by default. Compiled in for
 #   1) CI nightly builds — any GitHub Actions build that is not a release-tag
 #      build (GITHUB_REF_TYPE is "tag" only when a pushed vX.Y.Z tag is being
@@ -221,8 +224,15 @@ else ()
         $<$<NOT:$<CONFIG:Debug>>:IMGUI_DISABLE_DEMO_WINDOWS>)
 endif ()
 
+# sdrpp_stage_runtime_dlls(): MSVC tests and tools stage their DLLs beside
+# themselves, as sdriak.exe does below.
+include(${CMAKE_SOURCE_DIR}/cmake/sdrpp_stage_runtime_dlls.cmake)
+
 # Core of SDRIAK
 add_subdirectory("core")
+if (OPT_BUILD_MIRISDR_SOURCE)
+    target_compile_definitions(sdrpp_core PRIVATE SDRIAK_HAS_MIRISDR_SOURCE)
+endif ()
 
 function(sdrpp_add_optional_modules)
     foreach (_entry IN LISTS ARGN)
@@ -258,6 +268,7 @@ sdrpp_add_optional_modules(
     KIWISDR_SOURCE:source_modules/kiwisdr_source
     LIMESDR_SOURCE:source_modules/limesdr_source
     NETWORK_SOURCE:source_modules/network_source
+    OPENWEBRX_SOURCE:source_modules/openwebrx_source
     PERSEUS_SOURCE:source_modules/perseus_source
     PLUTOSDR_SOURCE:source_modules/plutosdr_source
     QMX_SOURCE:source_modules/qmx_source
@@ -269,10 +280,12 @@ sdrpp_add_optional_modules(
     SDDC_SOURCE:source_modules/sddc_source
     SDRIAK_SERVER_SOURCE:source_modules/sdriak_server_source
     SDRPLAY_SOURCE:source_modules/sdrplay_source
+    MIRISDR_SOURCE:source_modules/mirisdr_source
     SOAPY_SOURCE:source_modules/soapy_source
     SPECTRAN_SOURCE:source_modules/spectran_source
     SPECTRAN_HTTP_SOURCE:source_modules/spectran_http_source
     SPYSERVER_SOURCE:source_modules/spyserver_source
+    UBERSDR_SOURCE:source_modules/ubersdr_source
     USRP_SOURCE:source_modules/usrp_source
 )
 
@@ -302,6 +315,9 @@ sdrpp_add_optional_modules(
     VOR_RECEIVER:decoder_modules/vor_receiver
     WEATHER_SAT_DECODER:decoder_modules/weather_sat_decoder
 )
+if (TARGET dab_decoder)
+    target_compile_definitions(sdrpp_core PRIVATE SDRIAK_HAS_DAB_DECODER)
+endif ()
 
 # Misc
 sdrpp_add_optional_modules(
@@ -356,19 +372,17 @@ if (MSVC)
     set(_sdrpp_runtime_targets sdrpp ${_sdrpp_plugin_targets})
     list(REMOVE_DUPLICATES _sdrpp_runtime_targets)
 
-    set(_sdrpp_runtime_source_dirs "")
-    foreach (_pp ${CMAKE_PREFIX_PATH})
-        if (EXISTS "${_pp}/bin")
-            list(APPEND _sdrpp_runtime_source_dirs "${_pp}/bin")
-        endif ()
-    endforeach ()
-    list(REMOVE_DUPLICATES _sdrpp_runtime_source_dirs)
+    sdrpp_runtime_source_dirs(_sdrpp_runtime_source_dirs)
+    sdrpp_asan_runtime_dll(_sdrpp_asan_dll)
 
     set(_sdrpp_runtime_manifest "${CMAKE_CURRENT_BINARY_DIR}/sdrpp_runtime_dlls_$<CONFIG>.cmake")
     set(_sdrpp_runtime_manifest_content "set(SDRPP_RUNTIME_DLLS\n")
     foreach (_target IN LISTS _sdrpp_runtime_targets)
         string(APPEND _sdrpp_runtime_manifest_content "    [=[$<TARGET_RUNTIME_DLLS:${_target}>]=]\n")
     endforeach ()
+    if (_sdrpp_asan_dll)
+        string(APPEND _sdrpp_runtime_manifest_content "    [=[${_sdrpp_asan_dll}]=]\n")
+    endif ()
     string(APPEND _sdrpp_runtime_manifest_content ")\nset(SDRPP_RUNTIME_SOURCE_DIRS\n")
     foreach (_dir IN LISTS _sdrpp_runtime_source_dirs)
         string(APPEND _sdrpp_runtime_manifest_content "    [=[${_dir}]=]\n")
@@ -456,6 +470,10 @@ if (${CMAKE_SYSTEM_NAME} MATCHES "Linux")
     # don't need this — linuxdeploy bundles them into the AppDir automatically.
     if (SDRPP_DEPS_AUTOBUILD_PREFIX AND NOT OPT_BUILD_APPIMAGE)
         file(GLOB _sdrpp_bundled_dep_libs "${SDRPP_DEPS_AUTOBUILD_PREFIX}/lib/*.so*")
+        sdrpp_dep_is_system(fmt _sdrpp_fmt_is_system)
+        if (_sdrpp_fmt_is_system)
+            list(FILTER _sdrpp_bundled_dep_libs EXCLUDE REGEX "/libsdriak_fmtd?\\.so(\\..*)?$")
+        endif ()
         if (_sdrpp_bundled_dep_libs)
             install(FILES ${_sdrpp_bundled_dep_libs} DESTINATION lib)
         endif ()

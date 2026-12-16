@@ -59,14 +59,14 @@ if (OPT_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(band_picker_model_tests PRIVATE sdrpp_core)
     add_test(NAME band_picker_model_tests COMMAND band_picker_model_tests)
 
-    add_executable(bandplan_load_tests
-        tests/bandplan_load_tests.cpp
-        src/gui/widgets/bandplan.cpp)
+    # These loaders reach their state through exported symbols, so the tests
+    # link against the library instead of recompiling it. A source compiled
+    # into the test as well would define its globals twice, and they would
+    # be destroyed twice at exit.
+    add_executable(bandplan_load_tests tests/bandplan_load_tests.cpp)
     target_link_libraries(bandplan_load_tests PRIVATE sdrpp_core)
     add_test(NAME bandplan_load_tests COMMAND bandplan_load_tests)
 
-    # colormaps and the theme manager reach their state through exported
-    # symbols, so these link against the library instead of recompiling it.
     add_executable(colormap_load_tests tests/colormap_load_tests.cpp)
     target_link_libraries(colormap_load_tests PRIVATE sdrpp_core)
     add_test(NAME colormap_load_tests COMMAND colormap_load_tests)
@@ -102,6 +102,76 @@ if (OPT_BUILD_TESTS AND NOT ANDROID)
     add_executable(frame_tap_tests tests/frame_tap_tests.cpp)
     target_link_libraries(frame_tap_tests PRIVATE sdrpp_core)
     add_test(NAME frame_tap_tests COMMAND frame_tap_tests)
+
+    add_executable(iq_window_tests tests/iq_window_tests.cpp)
+    target_link_libraries(iq_window_tests PRIVATE sdrpp_core)
+    add_test(NAME iq_window_tests COMMAND iq_window_tests)
+
+    add_executable(spectrum_frame_tests tests/spectrum_frame_tests.cpp)
+    target_link_libraries(spectrum_frame_tests PRIVATE sdrpp_core)
+    add_test(NAME spectrum_frame_tests COMMAND spectrum_frame_tests)
+
+    add_executable(waterfall_history_tests tests/waterfall_history_tests.cpp)
+    target_include_directories(waterfall_history_tests PRIVATE src)
+    add_test(NAME waterfall_history_tests COMMAND waterfall_history_tests)
+
+    add_executable(rigctl_server_tests tests/rigctl_server_tests.cpp)
+    target_link_libraries(rigctl_server_tests PRIVATE sdrpp_core)
+    add_test(NAME rigctl_server_tests COMMAND rigctl_server_tests)
+
+    add_executable(ui_dispatcher_tests tests/ui_dispatcher_tests.cpp)
+    target_link_libraries(ui_dispatcher_tests PRIVATE sdrpp_core)
+    add_test(NAME ui_dispatcher_tests COMMAND ui_dispatcher_tests)
+
+    add_executable(playback_request_tests tests/playback_request_tests.cpp)
+    target_link_libraries(playback_request_tests PRIVATE sdrpp_core)
+    add_test(NAME playback_request_tests COMMAND playback_request_tests)
+
+    add_executable(latest_value_tests tests/latest_value_tests.cpp)
+    target_include_directories(latest_value_tests PRIVATE src)
+    target_link_libraries(latest_value_tests PRIVATE Threads::Threads)
+    add_test(NAME latest_value_tests COMMAND latest_value_tests)
+    set_tests_properties(latest_value_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(line_image_rows_tests tests/line_image_rows_tests.cpp)
+    target_include_directories(line_image_rows_tests PRIVATE src)
+    target_link_libraries(line_image_rows_tests PRIVATE Threads::Threads)
+    add_test(NAME line_image_rows_tests COMMAND line_image_rows_tests)
+    set_tests_properties(line_image_rows_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(flog_tests tests/flog_tests.cpp)
+    target_link_libraries(flog_tests PRIVATE sdrpp_core)
+    add_test(NAME flog_tests COMMAND flog_tests)
+
+    add_executable(freq_formatting_tests tests/freq_formatting_tests.cpp)
+    target_link_libraries(freq_formatting_tests PRIVATE sdrpp_core)
+    add_test(NAME freq_formatting_tests COMMAND freq_formatting_tests)
+
+    add_executable(path_picker_tests tests/path_picker_tests.cpp)
+    target_link_libraries(path_picker_tests PRIVATE sdrpp_core)
+    add_test(NAME path_picker_tests COMMAND path_picker_tests)
+
+    add_executable(networking_tests tests/networking_tests.cpp)
+    target_link_libraries(networking_tests PRIVATE sdrpp_core)
+    add_test(NAME networking_tests COMMAND networking_tests)
+
+    add_executable(websock_tests tests/websock_tests.cpp)
+    target_link_libraries(websock_tests PRIVATE sdrpp_core)
+    add_test(NAME websock_tests COMMAND websock_tests)
+
+    add_executable(curl_http_tests tests/curl_http_tests.cpp)
+    target_link_libraries(curl_http_tests PRIVATE sdrpp_core)
+    add_test(NAME curl_http_tests COMMAND curl_http_tests)
+
+    add_executable(remote_directory_tests tests/remote_directory_tests.cpp)
+    target_link_libraries(remote_directory_tests PRIVATE sdrpp_core)
+    add_test(NAME remote_directory_tests COMMAND remote_directory_tests)
+
+    add_executable(proxy_socket_tests tests/proxy_socket_tests.cpp tests/proxy_socket_tests_proxy.cpp)
+    target_link_libraries(proxy_socket_tests PRIVATE sdrpp_core)
+    add_test(NAME proxy_socket_tests COMMAND proxy_socket_tests)
+
+    sdrpp_stage_directory_runtime_dlls()
 endif ()
 
 target_compile_definitions(sdrpp_core PRIVATE
@@ -203,6 +273,11 @@ sdrpp_link_dep(sdrpp_core zstd PUBLIC PC_NAME libzstd
     STATIC_TARGETS zstd::libzstd_static)
 sdrpp_link_dep(sdrpp_core Volk PUBLIC PC_NAME volk TARGETS Volk::volk volk::volk volk)
 
+# {fmt} backs utils/flog. flog.h includes the {fmt} headers, so modules get
+# them through sdrpp_core; the compiled library keeps the formatting code out
+# of every translation unit.
+sdrpp_link_dep(sdrpp_core fmt PUBLIC TARGETS fmt::fmt)
+
 # libFLAC is a core implementation detail of the utils/wav writer (recorder
 # FLAC container). Modules consume wav::Writer, not FLAC itself — keep the
 # encoder headers out of wav.h so PRIVATE linkage holds.
@@ -223,14 +298,22 @@ sdrpp_link_dep(sdrpp_core libogg PRIVATE
     PC_NAME      ogg
     TARGETS      Ogg::ogg)
 
+# zlib backs utils/gzip (gzip-compressed control messages, e.g. UberSDR's
+# spectrum socket). libcurl already depends on it; linked PRIVATE, headers
+# kept out of gzip.h.
+sdrpp_link_dep(sdrpp_core ZLIB PRIVATE
+    PACKAGE_NAME ZLIB
+    PC_NAME      zlib
+    TARGETS      ZLIB::ZLIB)
+
 if (NOT ANDROID)
     find_package(OpenGL REQUIRED)
     target_link_libraries(sdrpp_core PUBLIC OpenGL::GL)
 endif ()
 
 if (MSVC)
-    # WinSock2
-    target_link_libraries(sdrpp_core PUBLIC wsock32 ws2_32 iphlpapi advapi32)
+    # WinSock2; WinHTTP evaluates PAC scripts (utils/proxy.cpp)
+    target_link_libraries(sdrpp_core PUBLIC wsock32 ws2_32 iphlpapi advapi32 winhttp)
 elseif (ANDROID)
     target_include_directories(sdrpp_core PUBLIC
         ${ANDROID_NDK}/sources/android/native_app_glue
