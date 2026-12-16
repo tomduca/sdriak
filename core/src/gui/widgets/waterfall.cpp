@@ -202,12 +202,12 @@ namespace ImGui {
                                           IM_COL32(50, 50, 50, 255), style::lineWidth());
                 const double offset = -k * range; // left of centre is positive
                 if (k == 0) {
-                    sprintf(buf, "0");
+                    utils::formatTo(buf, "0");
                 }
                 else {
-                    printAndScale(std::fabs(offset), buf);
-                    std::string label = std::string(offset > 0 ? "+" : "-") + buf;
-                    snprintf(buf, sizeof(buf), "%s", label.c_str());
+                    char mag[sizeof(buf)];
+                    utils::formatScaledLabel(std::fabs(offset), mag);
+                    utils::formatTo(buf, "{}{}", offset > 0 ? "+" : "-", mag);
                 }
                 ImVec2 txtSz = ImGui::CalcTextSize(buf);
                 float tx = roundf(xPos - (txtSz.x / 2.0));
