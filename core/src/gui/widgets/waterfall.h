@@ -126,9 +126,10 @@ namespace ImGui {
         void setWaterfallMax(float max);
         float getWaterfallMax();
 
-        // Set both ends at once (at most one recolour). With redraw false the
-        // new range applies to incoming lines only, even with full update on.
-        void setWaterfallRange(float min, float max, bool redraw = true);
+        // Set both ends at once. A range change colours incoming lines only:
+        // each history row keeps the range it was drawn with, also when zoom
+        // or pan reproject it.
+        void setWaterfallRange(float min, float max);
 
         void setZoom(double zoomLevel);
         void setOffset(double zoomOffset);
@@ -273,7 +274,7 @@ namespace ImGui {
         void onResize();
         void updateWaterfallFb(bool discardTexture = false);
         void projectWaterfallHistory();
-        void colorWaterfallRow(int slot, const float* spectrum);
+        void colorWaterfallRow(int slot, const float* spectrum, const WaterfallHistory::Levels& levels);
         void updateWaterfallTexture();
         void updateAllVFOs(bool checkRedrawRequired = false);
         bool calculateVFOSignalInfo(const float* fftLine, WaterfallVFO* vfo, float& strength, float& snr);

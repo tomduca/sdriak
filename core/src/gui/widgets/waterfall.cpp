@@ -838,29 +838,32 @@ namespace ImGui {
             reprojectAgain = false;
         }
 
+        // Reproject the whole history in one frame when it fits in the time
+        // budget, so a zoom or pan does not sweep down the waterfall. Very
+        // large FFTs still spread over a few frames, newest rows first.
         using Clock = std::chrono::steady_clock;
-        const auto deadline = Clock::now() + std::chrono::milliseconds(1);
-        const int end = std::min(history.size(), projectedRows + 16);
+        const auto deadline = Clock::now() + std::chrono::milliseconds(12);
+        const int end = history.size();
         const int bins = getRawFFTSize();
         const double offsetRatio = viewOffset / (wholeBandwidth / 2.0);
         const int drawDataSize = (viewBandwidth / wholeBandwidth) * bins;
         const int drawDataStart = ((double)bins / 2.0) * (offsetRatio + 1) - (drawDataSize / 2);
         do {
             doZoom(drawDataStart, drawDataSize, bins, dataWidth, history.row(projectedRows), projectionScratch.data());
-            colorWaterfallRow(history.slot(projectedRows), projectionScratch.data());
+            colorWaterfallRow(history.slot(projectedRows), projectionScratch.data(), history.levels(projectedRows));
             ++projectedRows;
         } while (projectedRows < end && Clock::now() < deadline);
         waterfallUpdate = true;
     }
 
-    void WaterFall::colorWaterfallRow(int slot, const float* spectrum) {
+    void WaterFall::colorWaterfallRow(int slot, const float* spectrum, const WaterfallHistory::Levels& levels) {
         textureFreshRows[slot] = 0;
         projectedTextureRows[slot] = {(viewOffset - viewBandwidth / 2.0) / wholeBandwidth,
                                       viewBandwidth / wholeBandwidth};
         uint32_t* row = waterfallFb.get() + size_t(slot) * dataWidth;
-        const float range = waterfallMax - waterfallMin;
+        const float range = levels.max - levels.min;
         for (int x = 0; x < dataWidth; ++x) {
-            const float fraction = range > 0 ? std::clamp((spectrum[x] - waterfallMin) / range, 0.0f, 1.0f) : 0.0f;
+            const float fraction = range > 0 ? std::clamp((spectrum[x] - levels.min) / range, 0.0f, 1.0f) : 0.0f;
             row[x] = waterfallPallet[int(fraction * (WATERFALL_RESOLUTION - 1))];
         }
     }
@@ -1228,12 +1231,14 @@ namespace ImGui {
         double offsetRatio = viewOffset / (wholeBandwidth / 2.0);
         int drawDataSize = (viewBandwidth / wholeBandwidth) * bins;
         int drawDataStart = (((double)bins / 2.0) * (offsetRatio + 1)) - (drawDataSize / 2);
+        // The row keeps the colour range in force now, for good.
+        history.setNewestLevels({waterfallMin, waterfallMax});
         const float* latest = history.latest();
         doZoom(drawDataStart, drawDataSize, bins, dataWidth, latest, latestFFT);
 
         if (waterfallVisible && waterfallHeight > 0) {
             textureRows[history.slot(0)] = {};
-            colorWaterfallRow(history.slot(0), latestFFT);
+            colorWaterfallRow(history.slot(0), latestFFT, history.levels(0));
             // Pushing a new row extends the contiguous set of projected rows.
             projectedRows = std::min(projectedRows + 1, history.size());
             waterfallUpdate = true;
@@ -1586,8 +1591,7 @@ namespace ImGui {
         if (min == waterfallMin) {
             return;
         }
-        waterfallMin = min;
-        if (_fullUpdate) { updateWaterfallFb(); };
+        waterfallMin = min; // incoming lines only
     }
 
     float WaterFall::getWaterfallMin() {
@@ -1599,22 +1603,20 @@ namespace ImGui {
         if (max == waterfallMax) {
             return;
         }
-        waterfallMax = max;
-        if (_fullUpdate) { updateWaterfallFb(); };
+        waterfallMax = max; // incoming lines only
     }
 
     float WaterFall::getWaterfallMax() {
         return waterfallMax;
     }
 
-    void WaterFall::setWaterfallRange(float min, float max, bool redraw) {
+    void WaterFall::setWaterfallRange(float min, float max) {
         std::lock_guard<std::recursive_mutex> lck(buf_mtx);
         if (min == waterfallMin && max == waterfallMax) {
             return;
         }
-        waterfallMin = min;
+        waterfallMin = min; // incoming lines only
         waterfallMax = max;
-        if (_fullUpdate && redraw) { updateWaterfallFb(); };
     }
 
     void WaterFall::updateAllVFOs(bool checkRedrawRequired) {
